@@ -5,7 +5,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::config;
+use crate::{config, push_store::StoreError};
 
 pub struct MollySocketDb {
     db: Arc<Mutex<rusqlite::Connection>>,
@@ -104,12 +104,22 @@ impl MollySocketDb {
         })
     }
 
-    pub fn add(&self, co: &Connection) -> Result<()> {
-        self.db.lock().unwrap().execute(
+    pub fn add_legacy(&self, co: &Connection) -> crate::push_store::Result<()> {
+        // Check enrollment in the same SQLite statement as the write so an
+        // encrypted import cannot commit between the check and replacement.
+        let inserted = self.db.lock().unwrap().execute(
             "INSERT INTO connections(uuid, device_id, password, endpoint, forbidden, last_registration)
-            VALUES (?, ?, ?, ?, ?, ?);",
-            [&co.uuid, &co.device_id.to_string(), &co.password, &co.endpoint, &String::from(if co.forbidden { "1" } else { "0" }), &i64::from(&co.last_registration).to_string()]
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM encrypted_subscriptions WHERE account_id=?1
+                 UNION ALL SELECT 1 FROM receiver_bridges WHERE account_id=?1
+             )",
+            rusqlite::params![co.uuid, co.device_id, co.password, co.endpoint, co.forbidden,
+                i64::from(&co.last_registration)],
         )?;
+        if inserted == 0 {
+            return Err(StoreError::EncryptionRequired);
+        }
         Ok(())
     }
 
@@ -174,7 +184,7 @@ mod tests {
         ));
         let db = MollySocketDb::open(directory.join("state.db")).unwrap();
         let uuid = "0d2ff653-3d88-43de-bcdb-f6657d3484e4";
-        db.add(&Connection::new(
+        db.add_legacy(&Connection::new(
             String::from(uuid),
             1,
             String::from("pass"),
@@ -205,14 +215,14 @@ mod tests {
             "synthetic-old-password".into(),
             "https://push.example.test/a".into(),
         );
-        db.add(&old).unwrap();
+        db.add_legacy(&old).unwrap();
         let new = Connection::new(
             old.uuid.clone(),
             2,
             "synthetic-new-password".into(),
             old.endpoint.clone(),
         );
-        db.add(&new).unwrap();
+        db.add_legacy(&new).unwrap();
         assert!(!db.forbid_if_current(&old, None).unwrap());
         assert!(!db.get(&old.uuid).unwrap().forbidden);
         assert!(db.forbid_if_current(&new, None).unwrap());

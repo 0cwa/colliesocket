@@ -5752,6 +5752,25 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn legacy_write_cannot_replace_a_connection_after_private_import() {
+        let dir = TestDir::new();
+        let mut importer = dir.store();
+        let legacy_db = crate::db::MollySocketDb::open(dir.path()).unwrap();
+        let e = enrollment();
+        let mut legacy = connection(&e);
+        assert!(!importer.is_enrolled(&e.account_id).unwrap());
+        legacy_db.add_legacy(&legacy).unwrap();
+        legacy.password = "stale-legacy-password".into();
+        importer.enroll(&e, NOW).unwrap();
+
+        assert_eq!(
+            legacy_db.add_legacy(&legacy),
+            Err(StoreError::EncryptionRequired)
+        );
+        assert!(legacy_db.get(&e.account_id).unwrap().password == e.password);
+    }
+
     #[tokio::test]
     async fn legacy_dispatch_fails_closed_after_upgrade_removal_or_credential_changes() {
         let dir = TestDir::new();
@@ -6330,6 +6349,11 @@ mod tests {
         };
         store.enroll_receiver(&primary, NOW).unwrap();
         let old_socket = co(&primary);
+        let legacy_db = crate::db::MollySocketDb::open(dir.path()).unwrap();
+        assert_eq!(
+            legacy_db.add_legacy(&old_socket),
+            Err(StoreError::EncryptionRequired)
+        );
         let generation = store
             .private_generation_for_connection(&old_socket)
             .unwrap()
