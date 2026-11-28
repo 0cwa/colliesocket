@@ -210,12 +210,13 @@ async fn post_with_guard(
     if let Some(authorization) = authorization {
         request = request.header("Authorization", authorization);
     }
-    // Recheck after DNS and client setup. Once authorized here the request
+    let request = request.build().map_err(|_| eyre!(Error::TransportFailed))?;
+    // Recheck after DNS and request construction. Once authorized here the request
     // is in flight, so a later local revoke cannot recall it from a provider.
     if !current().map_err(|code| eyre!(code))? {
         return Ok(None);
     }
-    request.send().await.map(Some).map_err(|error| {
+    client.execute(request).await.map(Some).map_err(|error| {
         // Drop the source error: reqwest Display/Debug includes endpoint tokens.
         if error.is_timeout() {
             eyre!(Error::TransportTimeout)
@@ -549,6 +550,34 @@ mod tests {
         assert_eq!(captured.headers["ttl"], "300");
         for forbidden in ["content-encoding", "topic", "authorization"] {
             assert!(!captured.headers.contains_key(forbidden));
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_or_unavailable_subscription_sends_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = Url::parse(&format!("http://{}/push", listener.local_addr().unwrap())).unwrap();
+
+        for authorization in [Ok(false), Err("state_unavailable")] {
+            let result = post_with_guard(
+                url.clone(),
+                Payload::Encrypted(encrypted_fixture()),
+                300,
+                Some(url.origin()),
+                None,
+                || authorization,
+            )
+            .await;
+            match authorization {
+                Ok(false) => assert!(result.unwrap().is_none()),
+                Err(error) => assert_eq!(result.unwrap_err().to_string(), error),
+                Ok(true) => unreachable!(),
+            }
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
         }
     }
     #[test]
