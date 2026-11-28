@@ -54,11 +54,11 @@ You can enable it `systemctl enable --now mollysocket`, the service is now activ
 
 ## (Option A) Proxy server
 
-You will need to proxy everything from `/` to `http://127.0.0.1:8020/` (8020 is the value define in the systemd unit file for `$ROCKET_PORT`, it can be changed if needed).
+Proxy browser discovery and status requests from `/` to `http://127.0.0.1:8020/` (8020 is the value defined in the systemd unit file for `$ROCKET_PORT`, and can be changed). The proxy is not an encrypted enrollment endpoint.
 
 You also need to forward the `Host` header.
 
-If you proxy from another path like `/molly/` instead of `/`, you also need to pass the original URL.
+Forward the `Host` header for browser discovery/status, including when proxying from a subpath. This server does not consume `X-Original-URL`, and the proxy is not an encrypted enrollment endpoint. `allowed_endpoints` entries are provider origins (scheme, host, optional port), never paths or queries; configure endpoint query requirements separately.
 
 For Nginx, it looks like:
 
@@ -66,31 +66,22 @@ For Nginx, it looks like:
     location / {
         proxy_pass http://127.0.0.1:8020/;
         proxy_set_header            Host $host;
-        proxy_set_header X-Original-URL $uri;
     }
 ```
 
-## (Option B) Air gapped mode
+## Enroll a receiver
 
-To find the MollySocket QR code:
+Encrypted receiver enrollment uses a [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md). Do not submit enrollment credentials through the homepage or reverse proxy.
 
-- If you can use port-forwarding through SSH to your server, then run the following command: `ssh -L 8020:localhost:8020 your_server`, then open http://localhost:8020 on your machine. You can ignore alerts if there are any. Then click on _airgapped mode_.
+## (Optional) Legacy Air Gapped compatibility
 
-- If you can't use port-forwarding, change `webserver` to `false` in your config file (_/etc/mollysocket/conf.toml_) and restart your service:
+Legacy Air Gapped mode is compatibility behavior, not encrypted enrollment. If an older client requires it, generate its QR locally with `mollysocket qr-code airgapped`. The command runs under the configured service environment and prints the QR in its terminal; it is not available from the browser homepage or systemd journal. Configure a valid VAPID key and an explicitly configured, unexpired `legacy_wake_until` deadline (no more than 24 hours ahead) first. The `qr-code url` command and HTTP registration route are disabled.
 
-```console
-# systemctl restart mollysocket
-# journalctl -u mollysocket
-# # This should show a QR code
-```
-
-After scanning the QR code, you will have a command to copy to run on your server. You must run this command as user `mollysocket` with `MOLLY_CONF=/etc/mollysocket/conf.toml`.
-
-For instance `sudo -su mollysocket MOLLY_CONF=/etc/mollysocket/conf.toml /usr/local/bin/ms connection add baab32b9-d60b-4c39-9e14-15d8f6e1527e 2 thisisrandom 'https://push.mydomain.tld/upthisisrandom?up'`.
+Do not use legacy `connection add` for encrypted enrollment. Use [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md). A successful provider response means the provider accepted the message, not that a device received it.
 
 ## (Optional) More restrictive configuration
 
-Once you have registered Molly (with option A or B), and you will be the only user using this service, you can restrict `allowed_uuids = ['baab32b9-d60b-4c39-9e14-15d8f6e1527e']` and `allowed_endpoints = ['https://push.mydomain.tld/upthisisrandom?up']` in the config file.
+Once you have registered a receiver, restrict `allowed_uuids` to its account and `allowed_endpoints` to its provider origin, such as `https://push.mydomain.tld`. Do not include the endpoint path or query in an origin allowlist entry.
 
 ## Backup the VAPID privkey
 

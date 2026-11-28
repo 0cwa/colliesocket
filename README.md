@@ -64,21 +64,18 @@ graph TD
 
 ## Setup
 
-1. You can install MollySocket via:
-    1. Docker/Podman: `docker pull ghcr.io/mollyim/mollysocket:latest`
-    2. Crates.io: `cargo install mollysocket` (see [INSTALL.md](INSTALL.md) for the setup) 
-    3. Direct download: <https://github.com/mollyim/mollysocket/releases> (see [INSTALL.md](INSTALL.md) for the setup)
+1. See the [CollieSocket install guide](INSTALL.md) and [container image guide](docs/IMAGE.md) for supported installation options.
 2. A [distributor app](https://unifiedpush.org/users/distributors/) (easiest is [ntfy](https://f-droid.org/en/packages/io.heckel.ntfy/))
-3. Go to the Settings > Notifications, change the delivery method to _UnifiedPush_ and scan the QR code shown on your MollySocket homepage
+3. The homepage is for discovery and status; it does not enroll encrypted receivers. Use a [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md). Never submit enrollment credentials through the homepage, a public endpoint, reverse proxy, or TLS-terminating edge.
 
 You can optionally install your own push server like ntfy or NextPush.
 For beginners, you can use a free service like ntfy.sh (do consider donating if you have the means).
 
 ## Web Server
 
-MollySocket exposes a web server so that Molly can send the information it needs to operate. You must configure TLS with a reverse proxy in front of MollySocket. Molly can only connect to the server over HTTPS.
+MollySocket's web server provides discovery and status. Configure TLS with a reverse proxy for browser access; this does not make it an encrypted enrollment endpoint. Molly can only connect to the server over HTTPS.
 
-It is possible to use MollySocket without the web server, but you will have to manually register the information MollySocket needs: see the **Air Gapped** mode on Android settings.
+Encrypted enrollment uses [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md). Legacy Air Gapped setup is separate compatibility behavior and requires an explicitly configured, time-limited `legacy_wake_until` and valid VAPID key before generating its QR code. The `qr-code url` command and HTTP registration flow are disabled.
 
 ## Configuration
 
@@ -160,22 +157,11 @@ You need to activate UnifiedPush first before your account ID is shown.
 
 * **Where is the MollySocket QR code?**
 
-First of all, setting up VAPID is a requirement to get this QR code, if you haven't please refer to section above.
+The legacy air-gapped QR requires a valid VAPID key and explicitly enabled, unexpired `legacy_wake_until` (no more than 24 hours ahead). It is not encrypted receiver enrollment; `qr-code url` is disabled.
 
-MollySocket is primarily designed to be run behind a reverse proxy. If this is the case, open your MollySocket URL in your browser and scan the QR code, or take a screenshot.
+The homepage behind a reverse proxy is for discovery/status; it does not enroll encrypted receivers. Use [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md).
 
-If you don't use MollySocket behind a reverse proxy, you wish to use it in air-gapped mode, then:
-- If you can use port-forwarding through SSH to your server, then run the following command: `ssh -L 8020:localhost:8020 your_server`, then open http://localhost:8020 on your machine. You can ignore alerts if there are any. Then click on _airgapped mode_.
-
-- If you can't use port-forwarding, change `webserver` to `false` in your config file, or via the environment variable `MOLLY_WEBSERVER=false` and restart your service:
-
-```console
-# systemctl restart mollysocket
-# journalctl -u mollysocket
-# # This should show a QR code
-```
-
-Scanning a QR code displayed on a dark theme currently doesn't work, so turn on your light theme before scanning.
+For compatibility with older clients, an operator may optionally generate the legacy air-gapped QR locally with `mollysocket qr-code airgapped`. This requires a valid VAPID key and an explicitly configured, unexpired `legacy_wake_until` deadline (at most 24 hours ahead). The command prints a QR in its terminal; the homepage and systemd journal do not provide one. This mode is separate from encrypted receiver enrollment.
 
 * **How to backup VAPID key?**
 
@@ -201,21 +187,20 @@ DSqYuWchrB6yIMYJtidvqANeRQic4uWy34afzZRsZnI
 
 You are using MollySocket behind a reverse proxy and the URL received by MollySocket doesn't match the one you are using in your web browser.
 
-You need to pass the original Host and the original URL to MollySocket with the `Host` and the `X-Original-URL` header. For instance, the Nginx config looks like this:
+Forward the `Host` header for browser discovery/status. The server does not consume `X-Original-URL`; this proxy is not an encrypted enrollment endpoint. `allowed_endpoints` entries must be origins (scheme, host, optional port), with no path or query. For instance, the Nginx config looks like this:
 
 ```nginx
     # change to /molly/ if you don't expose it on the root of your domain
     location / {
         proxy_pass http://127.0.0.1:8020/;
         proxy_set_header            Host $host;
-        proxy_set_header X-Original-URL $uri;
     }
 
 ```
 
 * **On the Android app, the status states _Invalid response from server_**
 
-The MollySocket server can't be reached on that URL or doesn't respond correctly. Does opening the URL in your mobile browser works ? You should see a QR code. Else, try to reconfigure MollySocket, by clicking on "MollySocket server" in Molly settings.
+The MollySocket server can't be reached on that URL or doesn't respond correctly. Check that the discovery URL is reachable, then reconfigure MollySocket in Molly settings. Encrypted enrollment uses [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md); the homepage does not show an enrollment QR.
 
 * **On the Android app, the status states _The account ID is refused by the server_**
 
@@ -233,22 +218,12 @@ Add your server to the _allowed_endpoints_: `["https://push.mydomain.tld"]`. _Th
 
 * **On the Android app, the status is _Waiting for confirmation from the MollySocket server_**
 
-It means you are using MollySocket in air-gapped mode and you don't have receive a test notification from the server.
+The server has not delivered a test notification to the phone. A successful provider response means only that the provider accepted the message.
 
 There might be 3 reasons for that:
-- You don't have yet registered your connection on a MollySocket server.
-    - It is better to use MollySocket configured with a web interface, see [Web Server](#web-server) for more information.
-    - If you can't have a web interface, you can use it in air gapped mode. The MollySocket server should be constantly running. You can use the docker-compose or follow the [Install doc](INSTALL.md).
-    - Then, if you stick with air gapped mode, you will need to add your account to the MollySocket registration. You can copy the parameter on the Android settings view. Then run:
+- The receiver has not completed encrypted enrollment. Follow [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md).
 
-```console
-$ # If you use docker-compose:
-$ docker compose run mollysocket <paste the parameters here>
-$ # Else, if you use the binary:
-$ mollysocket <paste the parameters here>
-```
-
-- It is possible you don't use a recent enough version of MollySocket and it hasn't send a request during the registration. You can run :
+- For an already enrolled encrypted receiver, `connection ping` queues an encrypted test. For a legacy account, the same command sends only a generic wake and is available only while legacy wake mode is enabled. See the [operator guide](docs/encrypted-push-server-v1.md) for current enrollment and operation instructions.
 ```console
 $ # Replace the UUID with your account Id
 $ # If you use docker-compose:
@@ -258,15 +233,15 @@ $ mollysocket connection ping c8d44128-5c99-4810-a7d3-71c079891c27
 ```
 - You have a problem with your UnifiedPush setup. You can get further troubleshooting information on this page: <https://unifiedpush.org/users/troubleshooting/>.
 
-* **I use the Air-gapped mode and I don't receive notifications**.
+* **I don't receive notifications**.
 
-If you use air-gapped mode, then Molly (android) can't test the setup and it assumes you have correctly setup everything. You should double check that the account ID is accepted by your mollysocket server and the endpoint is allowed by your mollysocket server (check the output logs).
+Check that the account ID is allowed and the push provider origin is present in `allowed_endpoints`. Legacy Air Gapped mode is optional compatibility behavior and does not enroll encrypted receivers.
 
 * **The status is _OK_ but I still don't get notifications**
 
 **If you are using MollySocket with a webserver,** go to Molly Settings > Notifications > UnifiedPush and click "Test configuration". If it doesn't work, you should try to reconfigure MollySocket, by clicking on "MollySocket server" in Molly settings.
 
-**If you are using in air-gapped mode,** run this command:
+To check connectivity for an encrypted account, run (legacy account examples require explicitly enabled legacy wake mode and send only a generic wake):
 
 ```console
 $ # Replace the UUID with your account Id
