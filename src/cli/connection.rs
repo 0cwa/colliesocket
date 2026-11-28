@@ -64,8 +64,8 @@ async fn add(
     let co = db::Connection::new(account.into(), device, password.into(), endpoint.into());
     db::MollySocketDb::new()
         .map_err(|_| "state_unavailable")?
-        .add(&co)
-        .map_err(|_| "state_unavailable")?;
+        .add_legacy(&co)
+        .map_err(|error| error.code())?;
     let url = url::Url::parse(endpoint).map_err(|_| "invalid_endpoint")?;
     // A provider failure is not an enrollment rollback or device unlink.
     if push::with_legacy_dispatch(&co, || post_allowed::post_legacy_wake(url))
