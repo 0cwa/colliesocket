@@ -6,11 +6,11 @@ This file shows how to install and configure mollysocket **on your system using 
 
 ## Install the binary with a dedicated user
 
-First of all, you need to install mollysocket on your system.
+CollieSocket is downstream of [MollySocket](https://github.com/mollyim/mollysocket). It keeps the `mollysocket` executable and `MOLLY_` configuration interface.
 
 #### Create a dedicated account
 
-The service will run with a dedicated account, so create it and switch to that user:
+The service will run with a dedicated account, so create it:
 
 ```console
 # useradd mollysocket -M
@@ -18,15 +18,28 @@ The service will run with a dedicated account, so create it and switch to that u
 
 #### Install the binary
 
-You have 2 solutions to install the binary.
+Build CollieSocket from this repository. The upstream MollySocket releases and `cargo install mollysocket` install MollySocket, not CollieSocket. This repository does not currently publish releases. For a locally built container candidate, see [docs/IMAGE.md](docs/IMAGE.md).
 
-1. Use an already compiled binary: <https://github.com/mollyim/mollysocket/releases/>. Download it to `/usr/local/bin/` and link the executable: `ln -s /usr/local/bin/{REPLACE_WITH_DOWNLOADED_MS} /usr/local/bin/ms`
+Install [Rust and Cargo](https://www.rust-lang.org/tools/install) and the system build dependencies, including a C compiler, pkg-config and OpenSSL development headers (for example, `build-essential pkg-config libssl-dev` on Debian). The repository pins Rust 1.90.0 in `rust-toolchain.toml`.
 
-2. Use cargo. This method allows you to use cargo to maintain mollysocket up to date. First of all, you need to [install cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html) (you need at least version 1.59). Then, install mollysocket using cargo: `cargo install mollysocket`. *You probably need to install some system packages, like libssl-dev libsqlite3-dev*. Then copy the compile binary to your system: `cp ~/.cargo/bin/mollysocket /usr/local/bin/ms`.
+```console
+$ git clone https://github.com/0cwa/colliesocket.git
+$ cd colliesocket
+$ cargo build --release --locked
+# install -m 0755 target/release/mollysocket /usr/local/bin/mollysocket
+# ln -s /usr/local/bin/mollysocket /usr/local/bin/ms
+```
+
+The `ms` alias is required by the service units below. Run the commands marked `#` as root.
 
 ## Install systemd services
 
-Download the 2 systemd unit files [mollysocket.service](https://github.com/mollyim/mollysocket/raw/main/mollysocket.service) and [mollysocket-vapid.service](https://github.com/mollyim/mollysocket/raw/main/mollysocket-vapid.service) and place them in the right direction `/etc/systemd/system/`.
+From the same checkout, install the two service units and reload systemd:
+
+```console
+# install -m 0644 mollysocket.service mollysocket-vapid.service /etc/systemd/system/
+# systemctl daemon-reload
+```
 
 ### Start the service
 
