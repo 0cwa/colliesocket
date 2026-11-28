@@ -69,16 +69,16 @@ graph TD
     2. Crates.io: `cargo install mollysocket` (see [INSTALL.md](INSTALL.md) for the setup) 
     3. Direct download: <https://github.com/mollyim/mollysocket/releases> (see [INSTALL.md](INSTALL.md) for the setup)
 2. A [distributor app](https://unifiedpush.org/users/distributors/) (easiest is [ntfy](https://f-droid.org/en/packages/io.heckel.ntfy/))
-3. Go to the Settings > Notifications, change the delivery method to _UnifiedPush_ and scan the QR code shown on your MollySocket homepage
+3. The homepage is for discovery and status; it does not enroll encrypted receivers. Use a protected private import or local pairing as described in the [server operator guide](docs/encrypted-push-server-v1.md). Never submit enrollment credentials through the homepage, a public endpoint, reverse proxy, or TLS-terminating edge.
 
 You can optionally install your own push server like ntfy or NextPush.
 For beginners, you can use a free service like ntfy.sh (do consider donating if you have the means).
 
 ## Web Server
 
-MollySocket exposes a web server so that Molly can send the information it needs to operate. You must configure TLS with a reverse proxy in front of MollySocket. Molly can only connect to the server over HTTPS.
+MollySocket's web server provides discovery and status. Configure TLS with a reverse proxy for browser access; this does not make it an encrypted enrollment endpoint. Molly can only connect to the server over HTTPS.
 
-It is possible to use MollySocket without the web server, but you will have to manually register the information MollySocket needs: see the **Air Gapped** mode on Android settings.
+Encrypted enrollment uses protected private import or local pairing; see the [server operator guide](docs/encrypted-push-server-v1.md). Legacy Air Gapped setup is separate compatibility behavior and requires an explicitly configured, time-limited `legacy_wake_until` and valid VAPID key before generating its QR code. The `qrcode url` command and HTTP registration flow are disabled.
 
 ## Configuration
 
@@ -160,11 +160,11 @@ You need to activate UnifiedPush first before your account ID is shown.
 
 * **Where is the MollySocket QR code?**
 
-First of all, setting up VAPID is a requirement to get this QR code, if you haven't please refer to section above.
+The legacy air-gapped QR requires a valid VAPID key and explicitly enabled, unexpired `legacy_wake_until` (no more than 24 hours ahead). It is not encrypted receiver enrollment; `qrcode url` is disabled.
 
-MollySocket is primarily designed to be run behind a reverse proxy. If this is the case, open your MollySocket URL in your browser and scan the QR code, or take a screenshot.
+The homepage behind a reverse proxy is for discovery/status; it does not enroll encrypted receivers. Use protected private import or local pairing as described in the [server operator guide](docs/encrypted-push-server-v1.md).
 
-If you don't use MollySocket behind a reverse proxy, you wish to use it in air-gapped mode, then:
+For legacy air-gapped mode, use the following only after configuring the required VAPID key and time-limited `legacy_wake_until`:
 - If you can use port-forwarding through SSH to your server, then run the following command: `ssh -L 8020:localhost:8020 your_server`, then open http://localhost:8020 on your machine. You can ignore alerts if there are any. Then click on _airgapped mode_.
 
 - If you can't use port-forwarding, change `webserver` to `false` in your config file, or via the environment variable `MOLLY_WEBSERVER=false` and restart your service:
@@ -201,7 +201,7 @@ DSqYuWchrB6yIMYJtidvqANeRQic4uWy34afzZRsZnI
 
 You are using MollySocket behind a reverse proxy and the URL received by MollySocket doesn't match the one you are using in your web browser.
 
-You need to pass the original Host and the original URL to MollySocket with the `Host` and the `X-Original-URL` header. For instance, the Nginx config looks like this:
+Pass the original Host and URL using the `Host` and `X-Original-URL` headers. This proxy is for discovery/status, not encrypted enrollment. `allowed_endpoints` entries must be origins (scheme, host, optional port), with no path or query. For instance, the Nginx config looks like this:
 
 ```nginx
     # change to /molly/ if you don't expose it on the root of your domain
