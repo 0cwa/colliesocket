@@ -1,6 +1,8 @@
 # Installation
 
-This file shows how to install and configure mollysocket **on your system using a systemd service**. For container installation, see the [container image guide](docs/IMAGE.md).
+This file shows how to install and configure mollysocket **on your system using a systemd service**.
+
+**This should be relevant if you use docker**
 
 ## Install the binary with a dedicated user
 
@@ -20,7 +22,7 @@ You have 2 solutions to install the binary.
 
 1. Use an already compiled binary: <https://github.com/mollyim/mollysocket/releases/>. Download it to `/usr/local/bin/` and link the executable: `ln -s /usr/local/bin/{REPLACE_WITH_DOWNLOADED_MS} /usr/local/bin/ms`
 
-2. Use cargo. Install [Cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html), then install MollySocket with `cargo install mollysocket` and copy the compiled binary to your system: `cp ~/.cargo/bin/mollysocket /usr/local/bin/ms`. Depending on your system, you may need packages such as `libssl-dev` and `libsqlite3-dev`.
+2. Use cargo. This method allows you to use cargo to maintain mollysocket up to date. First of all, you need to [install cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html) (you need at least version 1.59). Then, install mollysocket using cargo: `cargo install mollysocket`. *You probably need to install some system packages, like libssl-dev libsqlite3-dev*. Then copy the compile binary to your system: `cp ~/.cargo/bin/mollysocket /usr/local/bin/ms`.
 
 ## Install systemd services
 

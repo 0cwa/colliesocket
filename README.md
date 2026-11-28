@@ -223,7 +223,7 @@ The server has not delivered a test notification to the phone. A successful prov
 There might be 3 reasons for that:
 - The receiver has not completed encrypted enrollment. Follow [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md).
 
-- It is possible you don't use a recent enough version of MollySocket and it hasn't send a request during the registration. You can run :
+- For an already enrolled encrypted receiver, `connection ping` queues an encrypted test. For a legacy account, the same command sends only a generic wake and is available only while legacy wake mode is enabled. See the [operator guide](docs/encrypted-push-server-v1.md) for current enrollment and operation instructions.
 ```console
 $ # Replace the UUID with your account Id
 $ # If you use docker-compose:
@@ -241,7 +241,7 @@ Check that the account ID is allowed and the push provider origin is present in 
 
 **If you are using MollySocket with a webserver,** go to Molly Settings > Notifications > UnifiedPush and click "Test configuration". If it doesn't work, you should try to reconfigure MollySocket, by clicking on "MollySocket server" in Molly settings.
 
-To check server connectivity for an account, run:
+To check connectivity for an encrypted account, run (legacy account examples require explicitly enabled legacy wake mode and send only a generic wake):
 
 ```console
 $ # Replace the UUID with your account Id
