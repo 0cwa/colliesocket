@@ -1,8 +1,6 @@
 # Installation
 
-This file shows how to install and configure mollysocket **on your system using a systemd service**.
-
-**This should be relevant if you use docker**
+This file shows how to install and configure mollysocket **on your system using a systemd service**. For container installation, see the [container image guide](docs/IMAGE.md).
 
 ## Install the binary with a dedicated user
 
@@ -22,7 +20,7 @@ You have 2 solutions to install the binary.
 
 1. Use an already compiled binary: <https://github.com/mollyim/mollysocket/releases/>. Download it to `/usr/local/bin/` and link the executable: `ln -s /usr/local/bin/{REPLACE_WITH_DOWNLOADED_MS} /usr/local/bin/ms`
 
-2. Use cargo. This method allows you to use cargo to maintain mollysocket up to date. First of all, you need to [install cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html) (you need at least version 1.59). Then, install mollysocket using cargo: `cargo install mollysocket`. *You probably need to install some system packages, like libssl-dev libsqlite3-dev*. Then copy the compile binary to your system: `cp ~/.cargo/bin/mollysocket /usr/local/bin/ms`.
+2. Use cargo. Install [Cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html), then install MollySocket with `cargo install mollysocket` and copy the compiled binary to your system: `cp ~/.cargo/bin/mollysocket /usr/local/bin/ms`. Depending on your system, you may need packages such as `libssl-dev` and `libsqlite3-dev`.
 
 ## Install systemd services
 
@@ -45,7 +43,7 @@ Proxy browser discovery and status requests from `/` to `http://127.0.0.1:8020/`
 
 You also need to forward the `Host` header.
 
-Forward the original `Host` and `X-Original-URL` headers, including when proxying from a subpath. `allowed_endpoints` entries are provider origins (scheme, host, optional port), never paths or queries; configure endpoint query requirements separately.
+Forward the `Host` header for browser discovery/status, including when proxying from a subpath. This server does not consume `X-Original-URL`, and the proxy is not an encrypted enrollment endpoint. `allowed_endpoints` entries are provider origins (scheme, host, optional port), never paths or queries; configure endpoint query requirements separately.
 
 For Nginx, it looks like:
 
@@ -53,29 +51,18 @@ For Nginx, it looks like:
     location / {
         proxy_pass http://127.0.0.1:8020/;
         proxy_set_header            Host $host;
-        proxy_set_header X-Original-URL $uri;
     }
 ```
 
-## (Option B) Air gapped mode
+## Enroll a receiver
 
-Legacy Air Gapped mode is not encrypted enrollment. It requires a valid VAPID key and an explicitly configured, unexpired `legacy_wake_until` deadline (no more than 24 hours ahead). The `qrcode url` command and HTTP registration route are disabled. For encrypted receivers, use protected private import or local pairing in the [server operator guide](docs/encrypted-push-server-v1.md).
+Encrypted receiver enrollment uses a [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md). Do not submit enrollment credentials through the homepage or reverse proxy.
 
-To find the legacy MollySocket QR code:
+## (Optional) Legacy Air Gapped compatibility
 
-- If you can use port-forwarding through SSH to your server, then run the following command: `ssh -L 8020:localhost:8020 your_server`, then open http://localhost:8020 on your machine. You can ignore alerts if there are any. Then click on _airgapped mode_.
+Legacy Air Gapped mode is compatibility behavior, not encrypted enrollment. If an older client requires it, generate its QR locally with `mollysocket qr-code airgapped`. The command runs under the configured service environment and prints the QR in its terminal; it is not available from the browser homepage or systemd journal. Configure a valid VAPID key and an explicitly configured, unexpired `legacy_wake_until` deadline (no more than 24 hours ahead) first. The `qr-code url` command and HTTP registration route are disabled.
 
-- If you can't use port-forwarding, change `webserver` to `false` in your config file (_/etc/mollysocket/conf.toml_) and restart your service:
-
-```console
-# systemctl restart mollysocket
-# journalctl -u mollysocket
-# # This should show a QR code
-```
-
-After scanning the QR code, you will have a command to copy to run on your server. You must run this command as user `mollysocket` with `MOLLY_CONF=/etc/mollysocket/conf.toml`.
-
-Do not use legacy `connection add` for encrypted enrollment. Use the protected import or local pairing procedure in the [server operator guide](docs/encrypted-push-server-v1.md). A successful provider response means the provider accepted the message, not that a device received it.
+Do not use legacy `connection add` for encrypted enrollment. Use [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md). A successful provider response means the provider accepted the message, not that a device received it.
 
 ## (Optional) More restrictive configuration
 
