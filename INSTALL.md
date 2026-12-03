@@ -1,8 +1,6 @@
-# Installation
+# Install CollieSocket
 
-This file shows how to install and configure mollysocket **on your system using a systemd service**.
-
-**This should be relevant if you use docker**
+Use this guide to install CollieSocket as a systemd service. For a container build, see the [CollieSocket image guide](docs/IMAGE.md). The repository's [Compose example](docker-compose.yml) runs upstream MollySocket, not CollieSocket.
 
 ## Install the binary with a dedicated user
 
@@ -30,7 +28,13 @@ $ cargo build --release --locked
 # ln -s /usr/local/bin/mollysocket /usr/local/bin/ms
 ```
 
-The `ms` alias is required by the service units below. Run the commands marked `#` as root.
+The `ms` alias is required by the service units below. Run the commands marked `#` as root. The systemd units, service account, configuration paths and `MOLLY_` settings keep their existing `mollysocket` names.
+
+For an optional `colliesocket` command on a system where that name is unused, add a second alias. The existing commands and services continue to work:
+
+```console
+# ln -s /usr/local/bin/mollysocket /usr/local/bin/colliesocket
+```
 
 ## Install systemd services
 

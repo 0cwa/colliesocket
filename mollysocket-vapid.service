@@ -1,5 +1,5 @@
 [Unit]
-Description=Generate MollySocket VAPID key
+Description=Generate CollieSocket VAPID key
 
 [Service]
 Type=oneshot
