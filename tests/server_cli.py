@@ -463,16 +463,35 @@ class Harness:
         require(self.rows("PRAGMA user_version") == [(7,)], "SQLite schema marker differs from CLI")
         require(self.cli("migrate") == {"schema_version": 7}, "migration is not idempotent")
         before = self.snapshot()
+
+        def expect_startup_hint(hint, mode):
+            require(self.cli("server", error="unsafe_file") == {"error": "unsafe_file"},
+                    "server error JSON changed")
+            stdout, stderr = self.outputs[-2:]
+            require(not stdout and hint.encode() in stderr and mode.encode() in stderr,
+                    "server did not print the expected SQLite startup hint")
+            require(str(self.directory).encode() not in stderr,
+                    "startup hint disclosed a local path")
+
         self.db.chmod(0o644)
         try:
             self.cli("migrate", error="unsafe_file")
+            expect_startup_hint("SQLite database file rejected", "0600")
         finally:
             self.db.chmod(0o600)
         self.db.parent.chmod(0o755)
         try:
             self.cli("migrate", error="unsafe_file")
+            expect_startup_hint("SQLite state directory rejected", "0700")
         finally:
             self.db.parent.chmod(0o700)
+        sidecar = private_file(self.db.with_name(self.db.name + "-wal"), b"")
+        sidecar.chmod(0o644)
+        try:
+            expect_startup_hint("SQLite sidecar rejected", "0600")
+        finally:
+            sidecar.unlink()
+        self.mark("startup distinguishes unsafe directory, database, and sidecar without leaking paths")
         link = self.db.parent / "symlink.db"
         link.symlink_to(self.db)
         self.cli("migrate", config=self.make_config(db=str(link)), error="unsafe_file")
