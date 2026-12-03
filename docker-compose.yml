@@ -1,3 +1,4 @@
+# Upstream MollySocket example. For CollieSocket containers, see docs/IMAGE.md.
 services:
   mollysocket:
     image: ghcr.io/mollyim/mollysocket:1

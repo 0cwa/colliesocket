@@ -6,7 +6,9 @@ It preserves upstream history, attribution, the `mollysocket` executable and
 
 Use the [server operator guide](docs/encrypted-push-server-v1.md) for private
 enrollment, migration and rollback, and the [image guide](docs/IMAGE.md) for the
-pinned build and CI interface. Encrypted enrollments use protected private
+pinned build and CI interface. The root [`docker-compose.yml`](docker-compose.yml)
+uses the upstream MollySocket image; it does not install CollieSocket. Encrypted
+enrollments use protected private
 imports, loopback readiness and no plaintext fallback. Legacy wake mode is
 disabled by default. The upstream setup instructions below do not configure
 private encrypted enrollment.
