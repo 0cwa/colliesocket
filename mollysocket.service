@@ -20,6 +20,7 @@ User=mollysocket
 Group=mollysocket
 ConfigurationDirectory=mollysocket::ro
 StateDirectory=mollysocket
+StateDirectoryMode=0700
 UMask=0007
 ProtectHome=true
 ProtectSystem=true
