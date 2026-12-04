@@ -18,6 +18,13 @@ pub fn dummy_response() -> Result<[u8; 32], &'static str> {
     }
 }
 
+const DECAY_INTERVAL_SECONDS: i64 = 86_400;
+const MAX_ATTEMPTS: i64 = 21;
+
+fn attempt_delay(attempts: i64) -> i64 {
+    1_i64 << (attempts - 1).min(16)
+}
+
 pub struct Evaluator {
     server: OprfServer<Ristretto255>,
 }
@@ -60,17 +67,35 @@ impl Evaluator {
         if attempts == -1 {
             return Ok(None);
         }
-        if hash.len() != 32 || attempts < 0 || next_at < 0 {
+        if hash.len() != 32
+            || !(0..=MAX_ATTEMPTS).contains(&attempts)
+            || next_at < 0
+            || (attempts == 0 && next_at != 0)
+        {
             return Err("state_unavailable");
         }
         if !memcmp::eq(&hash, &sha256(token)) || now < next_at {
             return Ok(None);
         }
-        let attempts = attempts.saturating_add(1).min(21);
-        let delay = 1i64 << (attempts - 1).min(16);
+        // The last permitted evaluation is encoded by its deadline and the
+        // previous delay. Decay never depends on a client's claim of success.
+        let decayed = if attempts == 0 {
+            0
+        } else {
+            let last_at = next_at
+                .checked_sub(attempt_delay(attempts))
+                .filter(|value| *value >= 0)
+                .ok_or("state_unavailable")?;
+            let idle_days = now.saturating_sub(last_at) / DECAY_INTERVAL_SECONDS;
+            attempts.saturating_sub(idle_days).max(0)
+        };
+        let attempts = decayed.saturating_add(1).min(MAX_ATTEMPTS);
+        let deadline = now
+            .checked_add(attempt_delay(attempts))
+            .ok_or("state_unavailable")?;
         tx.execute(
             "UPDATE v5_oprf_limits SET attempts=?1, next_at=?2 WHERE handle=?3",
-            params![attempts, now.saturating_add(delay), handle.as_slice()],
+            params![attempts, deadline, handle.as_slice()],
         )
         .map_err(|_| "state_unavailable")?;
         tx.commit().map_err(|_| "state_unavailable")?;
@@ -260,6 +285,98 @@ mod tests {
             .is_none());
     }
     #[test]
+    fn backoff_decays_only_after_full_days_without_an_evaluation() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let handle = [11; 32];
+        let token = [12; 32];
+        provision(&db, &handle, &token).unwrap();
+        let evaluator = Evaluator::from_seed(&[4; 32]).unwrap();
+        let point = hex("609a0ae68c15a3cf6903766461307e5c8bb2f95e7e6550e1ffa2dc99e412803c");
+        let state = |db: &Connection| -> (i64, i64) {
+            db.query_row(
+                "SELECT attempts,next_at FROM v5_oprf_limits WHERE handle=?1",
+                params![handle.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        for now in [100, 101, 103, 107] {
+            assert!(evaluator
+                .evaluate(&mut db, &handle, &token, &point, now)
+                .unwrap()
+                .is_some());
+        }
+        assert_eq!(state(&db), (4, 115));
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &token, &point, 114)
+            .unwrap()
+            .is_none());
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &[99; 32], &point, 1_000_000)
+            .unwrap()
+            .is_none());
+        assert_eq!(state(&db), (4, 115));
+        let after_one_day = 107 + DECAY_INTERVAL_SECONDS;
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &token, &point, after_one_day)
+            .unwrap()
+            .is_some());
+        assert_eq!(state(&db), (4, after_one_day + 8));
+        let after_three_days = after_one_day + 3 * DECAY_INTERVAL_SECONDS;
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &token, &point, after_three_days)
+            .unwrap()
+            .is_some());
+        assert_eq!(state(&db), (2, after_three_days + 2));
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &token, &point, 100)
+            .unwrap()
+            .is_none());
+        assert_eq!(state(&db), (2, after_three_days + 2));
+        for day in 1..=12 {
+            let now = after_three_days + day * DECAY_INTERVAL_SECONDS;
+            assert!(evaluator
+                .evaluate(&mut db, &handle, &token, &point, now)
+                .unwrap()
+                .is_some());
+            assert_eq!(state(&db), (2, now + 2));
+        }
+        let second_handle = [13; 32];
+        provision(&db, &second_handle, &token).unwrap();
+        for now in [100, 101, 103, 107] {
+            assert!(evaluator
+                .evaluate(&mut db, &second_handle, &token, &point, now)
+                .unwrap()
+                .is_some());
+        }
+        let short_of_day = 107 + DECAY_INTERVAL_SECONDS - 1;
+        assert!(evaluator
+            .evaluate(&mut db, &second_handle, &token, &point, short_of_day)
+            .unwrap()
+            .is_some());
+        let second_state: (i64, i64) = db
+            .query_row(
+                "SELECT attempts,next_at FROM v5_oprf_limits WHERE handle=?1",
+                params![second_handle.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(second_state, (5, short_of_day + 16));
+        let long_idle = after_three_days + 42 * DECAY_INTERVAL_SECONDS;
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &token, &point, long_idle)
+            .unwrap()
+            .is_some());
+        assert_eq!(state(&db), (1, long_idle + 1));
+        assert_eq!(
+            evaluator.evaluate(&mut db, &handle, &token, &point, i64::MAX),
+            Err("state_unavailable")
+        );
+        assert_eq!(state(&db), (1, long_idle + 1));
+    }
+
+    #[test]
     fn competing_requests_charge_once_and_persist_across_reopen() {
         use std::{
             sync::{Arc, Barrier},
@@ -313,6 +430,23 @@ mod tests {
             .evaluate(&mut db, &handle, &token, &point, 101)
             .unwrap()
             .is_some());
+        drop(db);
+        // Reopening reconstructs the last attempt from the durable deadline;
+        // a full idle day reduces the prior count before charging again.
+        let mut db = Connection::open(&path).unwrap();
+        let after_day = 101 + DECAY_INTERVAL_SECONDS;
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &token, &point, after_day)
+            .unwrap()
+            .is_some());
+        let saved: (i64, i64) = db
+            .query_row(
+                "SELECT attempts,next_at FROM v5_oprf_limits WHERE handle=?1",
+                params![handle.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, (2, after_day + 2));
         drop(db);
         let gate = Arc::new(Barrier::new(2));
         let reset_path = path.clone();

@@ -161,9 +161,16 @@ constant timing, concealment from a traffic observer, or availability.
 The server charges authenticated attempts in a SQLite immediate transaction
 before evaluation, including an invalid point. The delay begins at 1 second,
 doubles for each permitted evaluation, and caps at 65536 seconds. Requests
-made before the deadline do not increase the delay. Every permitted evaluation,
-including a legitimate unlock, advances the delay; the server cannot verify
-which PIN was correct and provides no client-triggered success reset. After
+made before the deadline do not increase the delay. Before charging an eligible
+request, the server subtracts one from the prior attempt count for each full
+86400 seconds since the last permitted evaluation, down to zero, then charges
+one attempt. This decay applies equally to correct and incorrect guesses and
+allows a regularly used account to avoid accumulating an ever-growing delay;
+it also allows a slow attacker to recover budget over time. The server cannot
+verify which PIN was correct and provides no client-triggered success reset.
+The deadline and prior delay reconstruct the last permitted evaluation time
+from the durable state; a backward clock change fails closed until the deadline,
+while an attacker who can move the server clock forward can weaken the limit. After
 independently verifying an authorized recovery request, the operator may run
 `mollysocket oprf-reset --file FILE` using the protected 32-byte handle file.
 This resets an active handle's budget without changing its token or OPRF key;
