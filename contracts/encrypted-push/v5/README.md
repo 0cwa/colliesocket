@@ -62,7 +62,10 @@ returns 400. A lease is a complete replacement and creates a new worker
 generation. Endpoint DNS and address policy are rechecked on delivery, with no
 redirects; the worker rechecks that its generation is current after resolving
 the destination and before sending. A request already authorized can finish
-in flight. The registry remembers up to 4096 handles and their replay counters
+in flight. The server retries transient provider failures at most twice in
+memory, rechecking the lease on each attempt. It honors Retry-After up to five
+seconds; longer delays, process restarts and lease expiry discard the wake.
+The registry remembers up to 4096 handles and their replay counters
 in RAM until process exit, including expired handles. A restart changes the
 challenge and rejects captured requests from earlier boots, but resets the
 server's epoch floor. A client must reprovision through the operator bootstrap
@@ -78,7 +81,10 @@ AES-256-GCM ciphertext and 16-byte tag. AAD is ASCII
 the other 99 bytes are random. Generate a fresh independent wake key for each
 lease, including after server restart; a client must reject repeated nonces
 for the key for its entire lifetime and discard its replay cache only when it
-destroys the key. Clients must reject invalid tags and unknown kinds. Random
+destroys the key. The Rust `WakeReplayGuard` offers a bounded in-memory guard
+that fails closed at capacity; it cannot survive process restart, so clients
+must persist equivalent state or destroy the key before recreating the guard.
+Clients must reject invalid tags and unknown kinds. Random
 nonce uniqueness is probabilistic; keep the lease and key lifetime bounded.
 
 For UnifiedPush, the frame is encrypted again as a single RFC 8291
@@ -93,8 +99,8 @@ classification and end-to-end client support are not implemented.
 The experimental OPRF endpoint is disabled unless `oprf_seed_file` (or
 `MOLLY_OPRF_SEED_FILE`) names a protected 32-byte binary seed file. Keep the
 seed with the database; changing it changes every output. The database records
-a seed fingerprint and the server rejects an accidental mismatch. The listener must be
-behind TLS with a trusted endpoint. A privileged operator provisions a random
+a seed fingerprint and the server rejects an accidental mismatch. The listener
+must be behind TLS with a trusted endpoint. A privileged operator provisions a random
 32-byte handle and independent random 32-byte token, concatenated in a
 protected binary file, with `mollysocket oprf-provision --file FILE`. A
 protected 32-byte handle file passed to `mollysocket oprf-revoke --file FILE`
@@ -105,10 +111,12 @@ put them in logs.
 `POST /v5/oprf/evaluate` accepts exactly 96 raw bytes: handle, token and RFC
 9497 `ristretto255-SHA512` blinded element, each 32 bytes. A successful
 response is exactly the 32-byte RFC 9497 evaluation element. Wrong credentials,
-malformed points, throttled requests, and malformed bodies return 32 random
-bytes and status 200. A client must detect an unusable output through its
+malformed points, throttled requests, and malformed bodies return a freshly
+sampled random, valid non-identity Ristretto element encoded in 32 bytes with
+status 200. A client must detect an unusable output through its
 protected vault authentication; these response bytes do not themselves signal
-success. Service failures may return 503. Equal-size responses do not guarantee
+success. Database and request-read failures also return a dummy group element;
+randomness failure returns 503. Equal-size responses do not guarantee
 constant timing, concealment from a traffic observer, or availability.
 
 The server charges authenticated attempts in a SQLite immediate transaction

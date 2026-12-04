@@ -62,9 +62,54 @@ pub fn open_wake(key: &[u8; 32], frame: &[u8; FRAME_LEN]) -> Option<WakeKind> {
     }
 }
 
+/// Tracks authenticated nonces for one wake key. The guard deliberately does
+/// not evict: reaching capacity fails closed until the key is replaced. A
+/// caller must persist the nonce set or destroy the key before a restart;
+/// constructing a new guard for an existing key would allow old frames again.
+pub struct WakeReplayGuard {
+    key: [u8; 32],
+    seen: std::collections::HashSet<[u8; 12]>,
+    capacity: usize,
+}
+impl WakeReplayGuard {
+    pub fn new(key: [u8; 32], capacity: usize) -> Self {
+        Self {
+            key,
+            seen: std::collections::HashSet::new(),
+            capacity,
+        }
+    }
+    pub fn accept(&mut self, frame: &[u8; FRAME_LEN]) -> Option<WakeKind> {
+        let kind = open_wake(&self.key, frame)?;
+        let nonce: [u8; 12] = frame[..12].try_into().ok()?;
+        if self.seen.contains(&nonce) || self.seen.len() >= self.capacity {
+            return None;
+        }
+        self.seen.insert(nonce);
+        Some(kind)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_guard_only_charges_authenticated_frames_and_fails_closed_at_capacity() {
+        let key = [7; 32];
+        let first = seal_wake(&key, WakeKind::Wake).unwrap();
+        let second = seal_wake(&key, WakeKind::CallWake).unwrap();
+        let mut forged = first;
+        forged[40] ^= 1;
+        let mut guard = WakeReplayGuard::new(key, 1);
+        assert_eq!(guard.accept(&forged), None);
+        assert_eq!(guard.accept(&first), Some(WakeKind::Wake));
+        assert_eq!(guard.accept(&first), None);
+        assert_eq!(guard.accept(&second), None);
+        let mut rotated = WakeReplayGuard::new([8; 32], 1);
+        assert_eq!(rotated.accept(&first), None);
+        let new_frame = seal_wake(&[8; 32], WakeKind::CallWake).unwrap();
+        assert_eq!(rotated.accept(&new_frame), Some(WakeKind::CallWake));
+    }
     #[test]
     fn frame_round_trip_and_tamper() {
         let key = [7; 32];
