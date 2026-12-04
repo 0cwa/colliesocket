@@ -237,8 +237,9 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 /// Independent OpenSSL RFC8291 receiver, not the production sender library.
-fn decrypt_push(body: &[u8], receiver: &PKey<Private>, auth: &[u8; 16]) -> Option<Value> {
-    if body.len() != 4096 || body[16..20] != 4096u32.to_be_bytes() || body[20] != 65 {
+fn decrypt_webpush(body: &[u8], receiver: &PKey<Private>, auth: &[u8; 16]) -> Option<Vec<u8>> {
+    if !matches!(body.len(), 231 | 4096) || body[16..20] != 4096u32.to_be_bytes() || body[20] != 65
+    {
         return None;
     }
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).ok()?;
@@ -261,14 +262,18 @@ fn decrypt_push(body: &[u8], receiver: &PKey<Private>, auth: &[u8; 16]) -> Optio
         &cek[..16],
         Some(&nonce[..12]),
         &[],
-        &body[86..4080],
-        &body[4080..],
+        &body[86..body.len() - 16],
+        &body[body.len() - 16..],
     )
     .ok()?;
     if plaintext.last() != Some(&2) {
         return None;
     }
-    serde_json::from_slice(&plaintext[..plaintext.len() - 1]).ok()
+    Some(plaintext[..plaintext.len() - 1].to_vec())
+}
+
+fn decrypt_push(body: &[u8], receiver: &PKey<Private>, auth: &[u8; 16]) -> Option<Value> {
+    serde_json::from_slice(&decrypt_webpush(body, receiver, auth)?).ok()
 }
 
 struct CapturedPush {
@@ -711,4 +716,83 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     .expect("replacement socket session timed out");
     assert_eq!(subscription().endpoint, after_private_endpoint);
     assert_eq!(queued(), 0);
+
+    // Exercise the real v5 websocket callback and checked HTTP transport with
+    // independently decrypted Web Push and inner wake frames.
+    let registry = Arc::new(crate::v5_service::Registry::new([9; 32]).unwrap());
+    let boot = URL_SAFE_NO_PAD.decode(registry.boot()).unwrap();
+    let v5_receiver = receiver();
+    let v5_auth = [8; 16];
+    let wake_key = [7; 32];
+    let import = serde_json::to_vec(&json!({
+        "handle": URL_SAFE_NO_PAD.encode([6;32]), "account_id": ACCOUNT, "device_id": 2,
+        "password": PASSWORD, "endpoint": format!("{origin}/v5"),
+        "p256dh": URL_SAFE_NO_PAD.encode(public_key(&v5_receiver)),
+        "auth": URL_SAFE_NO_PAD.encode(v5_auth), "wake_key": URL_SAFE_NO_PAD.encode(wake_key),
+        "lease_key": URL_SAFE_NO_PAD.encode([4;32]), "epoch": 1, "sequence": 1, "ttl": 60
+    }))
+    .unwrap();
+    let mut signed = b"CollieSocket-v5-lease".to_vec();
+    signed.extend_from_slice(&boot);
+    signed.extend_from_slice(&import);
+    let mut request = hmac(&[9; 32], &signed);
+    request.extend_from_slice(&import);
+    let before = snapshot();
+    registry.import(&request).await.unwrap();
+    let route = registry.snapshot().pop().unwrap();
+    crate::v5_service::install_global(registry).unwrap();
+    let mut socket = LocalSignal {
+        inner: SignalWebSocket::new_v5(&route).unwrap(),
+        url: format!("ws://{}/", signal.local_addr().unwrap()),
+    };
+    let v5_server = async {
+        let (stream, _) = signal.accept().await.unwrap();
+        let mut peer = accept_async(stream).await.unwrap();
+        send(&mut peer, 90, b"opaque message".to_vec(), true).await;
+        ack(&mut peer, 90).await;
+        let (mut stream, _) = timeout(Duration::from_secs(5), provider.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break index + 4;
+            }
+            let mut chunk = [0; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&chunk[..n]);
+        };
+        while bytes.len() < header_end + 231 {
+            let mut chunk = [0; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        assert!(String::from_utf8_lossy(&bytes[..header_end]).starts_with("POST /v5 "));
+        let frame: [u8; 128] =
+            decrypt_webpush(&bytes[header_end..header_end + 231], &v5_receiver, &v5_auth)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert_eq!(
+            crate::v5::open_wake(&wake_key, &frame),
+            Some(crate::v5::WakeKind::Wake)
+        );
+        stream
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = peer.close(None).await;
+    };
+    let _ = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            socket.connect(native_tls::TlsConnector::new().unwrap()),
+            v5_server
+        )
+    })
+    .await
+    .expect("v5 signal wake timed out");
+    assert_eq!(snapshot(), before);
 }

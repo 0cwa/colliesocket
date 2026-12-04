@@ -1,0 +1,252 @@
+//! In-memory v5 bridge leases. No v5 registration is written to SQLite.
+use crate::v5::{Handle, WakeKind};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use colliesocket_push::SubscriptionKeys;
+use openssl::{hash::MessageDigest, memcmp, pkey::PKey, sign::Signer};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
+pub fn install_global(registry: Arc<Registry>) -> Result<(), &'static str> {
+    REGISTRY.set(registry).map_err(|_| "state_unavailable")
+}
+pub fn global() -> Option<&'static Arc<Registry>> {
+    REGISTRY.get()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Import {
+    handle: String,
+    account_id: String,
+    device_id: u32,
+    password: String,
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+    wake_key: String,
+    lease_key: String,
+    epoch: u64,
+    sequence: u64,
+    ttl: u32,
+}
+#[derive(Clone)]
+pub struct Route {
+    pub handle: Handle,
+    pub generation: u64,
+    pub account_id: String,
+    pub device_id: u32,
+    pub password: String,
+    pub endpoint: String,
+    pub keys: SubscriptionKeys,
+    pub wake_key: [u8; 32],
+    pub expires: Instant,
+}
+struct Record {
+    auth_key: [u8; 32],
+    epoch: u64,
+    sequence: u64,
+    route: Option<Route>,
+}
+struct Records {
+    entries: HashMap<Handle, Record>,
+    generation: u64,
+}
+pub struct Registry {
+    boot: [u8; 32],
+    key: [u8; 32],
+    records: Mutex<Records>,
+}
+fn decode32(s: &str) -> Option<[u8; 32]> {
+    let v = URL_SAFE_NO_PAD.decode(s).ok()?;
+    if URL_SAFE_NO_PAD.encode(&v) != s {
+        return None;
+    }
+    v.try_into().ok()
+}
+fn sign(key: &[u8; 32], boot: &[u8; 32], bytes: &[u8]) -> Result<[u8; 32], &'static str> {
+    let pkey = PKey::hmac(key).map_err(|_| "state_unavailable")?;
+    let mut signer =
+        Signer::new(MessageDigest::sha256(), &pkey).map_err(|_| "state_unavailable")?;
+    for value in [b"CollieSocket-v5-lease".as_slice(), boot, bytes] {
+        signer.update(value).map_err(|_| "state_unavailable")?;
+    }
+    signer
+        .sign_to_vec()
+        .map_err(|_| "state_unavailable")?
+        .try_into()
+        .map_err(|_| "state_unavailable")
+}
+impl Registry {
+    pub fn new(key: [u8; 32]) -> Result<Self, &'static str> {
+        let mut boot = [0; 32];
+        openssl::rand::rand_bytes(&mut boot).map_err(|_| "state_unavailable")?;
+        Ok(Self {
+            boot,
+            key,
+            records: Mutex::new(Records {
+                entries: HashMap::new(),
+                generation: 0,
+            }),
+        })
+    }
+    pub fn boot(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.boot)
+    }
+    pub async fn import(&self, request: &[u8]) -> Result<(), &'static str> {
+        if request.len() <= 32 || request.len() > 8192 {
+            return Err("invalid_lease");
+        }
+        let (mac, bytes) = request.split_at(32);
+        let import: Import = serde_json::from_slice(bytes).map_err(|_| "invalid_lease")?;
+        let handle = Handle(decode32(&import.handle).ok_or("invalid_lease")?);
+        let wake_key = decode32(&import.wake_key).ok_or("invalid_lease")?;
+        let lease_key = decode32(&import.lease_key).ok_or("invalid_lease")?;
+        {
+            let records = self.records.lock().map_err(|_| "state_unavailable")?;
+            let auth = records
+                .entries
+                .get(&handle)
+                .map(|record| &record.auth_key)
+                .unwrap_or(&self.key);
+            if !memcmp::eq(mac, &sign(auth, &self.boot, bytes)?) {
+                return Err("invalid_lease");
+            }
+        }
+        if !crate::push_store::canonical_uuid(&import.account_id, false)
+            || !crate::config::is_uuid_valid(&import.account_id)
+            || import.device_id == 0
+            || import.password.is_empty()
+            || import.password.len() > 256
+            || !import.password.bytes().all(|b| (33..=126).contains(&b))
+            || import.epoch == 0
+            || import.sequence == 0
+            || import.ttl == 0
+            || import.ttl > 3600
+        {
+            return Err("invalid_lease");
+        }
+        let keys = SubscriptionKeys::from_base64url(&import.p256dh, &import.auth)
+            .map_err(|_| "invalid_lease")?;
+        if !crate::config::is_endpoint_valid(&import.endpoint).await {
+            return Err("invalid_lease");
+        }
+        let expires = Instant::now()
+            .checked_add(Duration::from_secs(import.ttl.into()))
+            .ok_or("invalid_lease")?;
+        let mut records = self.records.lock().map_err(|_| "state_unavailable")?;
+        let auth = records
+            .entries
+            .get(&handle)
+            .map(|record| &record.auth_key)
+            .unwrap_or(&self.key);
+        if !memcmp::eq(mac, &sign(auth, &self.boot, bytes)?) {
+            return Err("invalid_lease");
+        }
+        if let Some(record) = records.entries.get(&handle) {
+            if import.epoch < record.epoch
+                || (import.epoch == record.epoch && import.sequence <= record.sequence)
+            {
+                return Err("invalid_lease");
+            }
+        } else if records.entries.len() >= 4096 {
+            return Err("state_unavailable");
+        }
+        records.generation = records
+            .generation
+            .checked_add(1)
+            .ok_or("state_unavailable")?;
+        let route = Route {
+            handle,
+            generation: records.generation,
+            account_id: import.account_id,
+            device_id: import.device_id,
+            password: import.password,
+            endpoint: import.endpoint,
+            keys,
+            wake_key,
+            expires,
+        };
+        records.entries.insert(
+            handle,
+            Record {
+                auth_key: lease_key,
+                epoch: import.epoch,
+                sequence: import.sequence,
+                route: Some(route),
+            },
+        );
+        Ok(())
+    }
+    pub fn snapshot(&self) -> Vec<Route> {
+        let Ok(mut records) = self.records.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for record in records.entries.values_mut() {
+            if record
+                .route
+                .as_ref()
+                .is_some_and(|route| route.expires <= now)
+            {
+                record.route = None;
+            }
+            if let Some(route) = &record.route {
+                out.push(route.clone());
+            }
+        }
+        out
+    }
+    pub fn current(&self, handle: Handle, generation: u64) -> bool {
+        self.records
+            .lock()
+            .ok()
+            .and_then(|records| {
+                records
+                    .entries
+                    .get(&handle)
+                    .and_then(|r| r.route.as_ref())
+                    .map(|r| r.generation == generation && r.expires > Instant::now())
+            })
+            .unwrap_or(false)
+    }
+    pub async fn send(&self, handle: Handle, generation: u64) -> Result<bool, &'static str> {
+        let route = self
+            .records
+            .lock()
+            .map_err(|_| "state_unavailable")?
+            .entries
+            .get(&handle)
+            .and_then(|record| record.route.as_ref())
+            .filter(|route| route.generation == generation && route.expires > Instant::now())
+            .cloned();
+        let Some(route) = route else {
+            return Ok(false);
+        };
+        let frame = crate::v5::seal_wake(&route.wake_key, WakeKind::Wake)?;
+        let body = route
+            .keys
+            .encrypt(&frame)
+            .map_err(|_| "encryption_failed")?;
+        let url = url::Url::parse(&route.endpoint).map_err(|_| "invalid_endpoint")?;
+        let ttl = route
+            .expires
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .min(300) as u32;
+        if ttl == 0 {
+            return Ok(false);
+        }
+        let result = crate::utils::post_allowed::post_v5_encrypted_if(url, body, ttl, || {
+            Ok(self.current(handle, generation))
+        })
+        .await
+        .map_err(|_| "transport_failed")?;
+        Ok(result.is_some())
+    }
+}

@@ -1,84 +1,125 @@
-# Encrypted push v5: design draft
+# CollieSocket encrypted push v5: experimental contract
 
-This document is a design draft, not an implemented or interoperable wire
-contract. V1–v4 remain unchanged. V5 requires a separate protocol and
-migration procedure before deployment; a v4 enrollment is not a v5 lease.
+V5 adds in-memory multi-account bridge leases and fixed-size encrypted wakes.
+V1–v4 and pairing/v1 are unchanged. V5 is experimental: clients, migrations,
+replay protection across the complete device lifecycle, durable epoch rollback
+protection, and a security review are not yet provided. Do not treat this draft
+as a frozen interoperability contract.
 
-## Goals and limits
+## Privacy and operation
 
-A device uses one UnifiedPush endpoint for its accounts. Each account has an
-independently generated opaque routing handle and wake encryption key. A wake
-is a fixed 128-byte encrypted frame, including an encrypted wake kind such as
-`call_wake`; the receiver tries only unlocked account keys. A locked or
-shredded account silently drops the wake without contacting the server.
-Frames must not contain account identifiers in plaintext. Provider acceptance
-is not device delivery.
+A device may use one UnifiedPush endpoint for multiple accounts. Each bridge
+has an independently random 32-byte handle and wake key. The server sees the
+linked-device credentials and the shared endpoint while leases are active and
+can correlate those accounts in memory. The distributor and observers can also
+correlate endpoint use, addresses, timing and traffic volume. Handles do not
+hide those relationships. V5 stores no account lease, queue or revocation
+history in SQLite; process restart loses all leases. Protect logs, swap, crash
+dumps and backups separately. Expired bridge credentials and wake keys leave
+the registry when it is next scanned; already running workers can retain them
+until cancelled. A provider 2xx means acceptance, not device delivery.
 
-The server needs account credentials to maintain each live Signal bridge and
-can correlate accounts routed through a common endpoint while those leases
-are active. A common endpoint, network timing, traffic volume, IP addresses,
-and the distributor can also correlate traffic. Opaque handles alone do not
-provide unlinkability or hide the number of active bridges from the server.
-No account lease, per-account routing record, queue, or revocation history may
-be persisted for v5; restart drops leases. Operators must consider logs, crash
-dumps, swap and backups separately. A device must reestablish leases after a
-restart. Existing v1–v4 persistence remains as specified by those versions.
+The device tries the wake against unlocked account keys. A locked or shredded
+account drops a wake and makes no server revocation call. Keep wakes generic at
+the OS layer. V5 does not automatically migrate or retire v1–v4 registrations:
+operators must arrange a separate linked device or retire the old route. A
+`push_only` server does not start Signal workers.
 
-## Required protocol decisions before implementation
+## Establishing and renewing leases
 
-The frame cipher, nonce and tag layout, associated data, padding, replay
-handling and key rotation must be specified with test vectors. Lease creation
-and renewal need authenticated client and bridge identities, bounded expiry,
-resource limits, destination validation and safe concurrent replacement. The
-meaning and durable storage of `min_valid_epoch` must be specified without
-creating a persistent per-account history or allowing rollback after restart.
-The migration must define how old routes are retired without interrupting
-clients and must not silently downgrade encrypted enrollments. All outbound
-requests retain the existing destination and redirect protections.
+Enable the experimental listener by configuring `v5_key_file` (or
+`MOLLY_V5_KEY_FILE`) to a protected file containing 32 random binary bytes.
+This key is an **operator bootstrap secret**: anyone who holds it can create
+new bridge leases. Keep the listener behind authenticated TLS and distribute
+bootstrap authority only through a confidential, authenticated operator path.
+Each new account uses independent random 32-byte handle, lease key and wake
+key. The handle is an opaque identifier, not an account identifier.
+
+`GET /v5/boot` returns JSON with `boot`, the unpadded base64url encoding of a
+fresh random 32-byte challenge chosen on each server start. Send `POST
+/v5/lease` with a binary body of a 32-byte HMAC-SHA256 tag followed by a UTF-8
+JSON object, at most 8192 bytes total. HMAC input is the ASCII bytes
+`CollieSocket-v5-lease`, followed by the decoded boot challenge, followed by
+the exact JSON bytes. Initial creation uses the operator bootstrap key. For an
+existing handle, including one whose lease has expired, use its current
+per-handle lease key; the bootstrap key cannot replace it during that process
+lifetime. A successful update installs the supplied lease key for the next
+update. Authentication is checked again after endpoint validation and under
+the registry lock.
+
+The strict JSON object contains exactly these members:
+
+| Member | Meaning |
+| --- | --- |
+| `handle`, `wake_key`, `lease_key` | Canonical unpadded base64url of 32 bytes each. |
+| `account_id`, `device_id`, `password` | Signal linked-device credentials; UUID is canonical lowercase, device ID is positive, password is 1–256 printable non-space ASCII bytes. |
+| `endpoint`, `p256dh`, `auth` | UnifiedPush endpoint and RFC 8291 subscription keys, validated using the existing endpoint policy and canonical key rules. |
+| `epoch`, `sequence` | Positive unsigned 64-bit integers. Within this server process, an update must increase the epoch or increase the sequence at the same epoch. |
+| `ttl` | Integer lease duration in seconds, 1–3600. |
+
+Success returns 204; invalid, unauthenticated, stale or policy-rejected input
+returns 400. A lease is a complete replacement and creates a new worker
+generation. Endpoint DNS and address policy are rechecked on delivery, with no
+redirects; the worker rechecks that its generation is current after resolving
+the destination and before sending. A request already authorized can finish
+in flight. The registry remembers up to 4096 handles and their replay counters
+in RAM until process exit, including expired handles. A restart changes the
+challenge and rejects captured requests from earlier boots, but resets the
+server's epoch floor. A client must reprovision through the operator bootstrap
+path after restart. An authorized bootstrap holder can submit an older epoch
+with a new challenge; durable per-handle epoch rollback protection remains
+unimplemented. These limits prevent a stronger revocation claim.
+
+## Wake frame
+
+The inner frame is exactly 128 bytes: random 12-byte nonce, 100-byte
+AES-256-GCM ciphertext and 16-byte tag. AAD is ASCII
+`CollieSocket-v5-wake`. Plaintext byte 0 is 1 for wake or 2 for call wake;
+the other 99 bytes are random. Generate a fresh independent wake key for each
+lease, including after server restart; a client must reject repeated nonces
+for the key for its entire lifetime and discard its replay cache only when it
+destroys the key. Clients must reject invalid tags and unknown kinds. Random
+nonce uniqueness is probabilistic; keep the lease and key lifetime bounded.
+
+For UnifiedPush, the frame is encrypted again as a single RFC 8291
+`aes128gcm` record, producing a fixed 231-byte HTTP body. The distributor
+removes that layer and delivers the 128-byte frame. The current Signal worker
+emits kind 1 for urgent envelopes. Kind 2 is defined in the frame helper, but
+the worker does not infer a call from encrypted Signal content; priority call
+classification and end-to-end client support are not implemented.
 
 ## Optional blinded unlock evaluation
 
-An optional service may evaluate RFC 9497 base-mode OPRF using
-`ristretto255-SHA512`. The client blinds its input; the server receives a
-blinded group element, not a plaintext PIN. This does not protect a PIN sent
-unblinded by a faulty or malicious client. The server must validate encoded
-points and use a reviewed interoperable RFC 9497 implementation and vectors.
+The experimental OPRF endpoint is disabled unless `oprf_seed_file` (or
+`MOLLY_OPRF_SEED_FILE`) names a protected 32-byte binary seed file. Keep the
+seed with the database; changing it changes every output. The database records
+a seed fingerprint and the server rejects an accidental mismatch. The listener must be
+behind TLS with a trusted endpoint. A privileged operator provisions a random
+32-byte handle and independent random 32-byte token, concatenated in a
+protected binary file, with `mollysocket oprf-provision --file FILE`. A
+protected 32-byte handle file passed to `mollysocket oprf-revoke --file FILE`
+permanently retires the handle. A retired handle cannot be reused. Transfer
+credentials to the client through a confidential authenticated channel; never
+put them in logs.
 
-A usable rate limit requires authenticated, unguessable handles, a durable
-atomic per-handle attempt budget, exponential backoff, epoch revocation,
-restart and rollback protection, and bounded resource use. Concurrent requests
-must not bypass the budget. The protocol must define enrollment, recovery,
-key custody and rotation, client authentication, denial-of-service tradeoffs,
-and behavior during outages. Response size alone does not hide status if HTTP
-codes, timing, connection behavior or retry intervals differ. Define and test
-what constant-shape means for valid, invalid and throttled requests before
-exposing an endpoint. Short PIN security depends on the entire client and
-server design, including the absence of an offline verifier; this draft makes
-no such guarantee.
+`POST /v5/oprf/evaluate` accepts exactly 96 raw bytes: handle, token and RFC
+9497 `ristretto255-SHA512` blinded element, each 32 bytes. A successful
+response is exactly the 32-byte RFC 9497 evaluation element. Wrong credentials,
+malformed points, throttled requests, and malformed bodies return 32 random
+bytes and status 200. A client must detect an unusable output through its
+protected vault authentication; these response bytes do not themselves signal
+success. Service failures may return 503. Equal-size responses do not guarantee
+constant timing, concealment from a traffic observer, or availability.
 
-## Experimental primitives
-
-The library currently includes unexposed experimental primitives. They do not
-implement a deployment-ready v5 service and do not alter discovery. The wake
-primitive uses AES-256-GCM: bytes 0–11 are a random nonce, bytes 12–111 are
-100 bytes of ciphertext, and bytes 112–127 are the tag. AAD is ASCII
-`CollieSocket-v5-wake`. Plaintext byte 0 is 1 for wake or 2 for call wake;
-the other 99 bytes are random. Receivers must reject invalid tags and unknown
-kinds, enforce replay protection, and limit key lifetime to keep random nonce
-collision probability acceptable. This layout is provisional.
-
-The in-process lease helper accepts an already authenticated provisioning
-operation and authenticates renewal using HMAC-SHA256. Its MAC input is ASCII
-`CollieSocket-v5-renew` followed by a 32-byte handle, an 8-byte epoch, an
-8-byte sequence and a 4-byte TTL in seconds, all integers big-endian. TTL is
-1–3600 seconds. A sequence must increase, and expired leases cannot renew.
-This helper is not connected to enrollment or Signal and does not provide
-persistent epoch revocation.
-
-The experimental OPRF helper evaluates RFC 9497 base mode after a SQLite
-immediate transaction charges an authenticated handle. An authorized attempt,
-including an invalid point, increases its delay from 1 second by powers of
-two to a maximum of 65536 seconds. It is not an endpoint: provisioning,
-clock rollback and database rollback resistance, key management, persistent
-storage configuration, response behavior, and administrative recovery remain
-unimplemented. Do not rely on it for PIN protection.
+The server charges authenticated attempts in a SQLite immediate transaction
+before evaluation, including an invalid point. The delay begins at 1 second,
+doubles for each permitted evaluation, and caps at 65536 seconds. Requests
+made before the deadline do not increase the delay. Every permitted evaluation,
+including a legitimate unlock, advances the delay; the server cannot verify
+which PIN was correct and provides no success reset. Revocation is permanent
+for a handle in the current database, and provisioning another handle is an
+operator action. Database snapshot rollback protection, secure reset and account
+recovery are not implemented; restoring a database can restore an earlier
+budget or a revoked handle. A malicious or faulty client can send unblinded
+input. Do not rely on this experimental endpoint for short-PIN protection
+without resolving those limits and reviewing the client.

@@ -42,6 +42,9 @@ impl Evaluator {
         let Some((hash, attempts, next_at)) = row else {
             return Ok(None);
         };
+        if attempts == -1 {
+            return Ok(None);
+        }
         if hash.len() != 32 || attempts < 0 || next_at < 0 {
             return Err("state_unavailable");
         }
@@ -68,6 +71,29 @@ impl Evaluator {
 pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS v5_oprf_limits (handle BLOB PRIMARY KEY NOT NULL, token_hash BLOB NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL) WITHOUT ROWID;")
 }
+/// Bind the database to its OPRF seed, failing closed on accidental rotation.
+pub fn bind_seed(db: &mut Connection, seed: &[u8; 32]) -> rusqlite::Result<bool> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS v5_oprf_meta (id INTEGER PRIMARY KEY CHECK(id=1), seed_hash BLOB NOT NULL)")?;
+    let fingerprint = sha256(seed);
+    let old: Option<Vec<u8>> = tx
+        .query_row("SELECT seed_hash FROM v5_oprf_meta WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let valid = match old {
+        None => {
+            tx.execute(
+                "INSERT INTO v5_oprf_meta VALUES (1,?1)",
+                params![fingerprint.as_slice()],
+            )?;
+            true
+        }
+        Some(existing) => existing.len() == 32 && memcmp::eq(&existing, &fingerprint),
+    };
+    tx.commit()?;
+    Ok(valid)
+}
 /// Call only from a protected enrollment path with CSPRNG handle and token.
 pub fn provision(db: &Connection, handle: &[u8; 32], token: &[u8; 32]) -> rusqlite::Result<()> {
     db.execute(
@@ -75,6 +101,10 @@ pub fn provision(db: &Connection, handle: &[u8; 32], token: &[u8; 32]) -> rusqli
         params![handle.as_slice(), sha256(token).as_slice()],
     )?;
     Ok(())
+}
+/// Permanently retire a handle; its identifier cannot be provisioned again.
+pub fn revoke(db: &Connection, handle: &[u8; 32]) -> rusqlite::Result<bool> {
+    Ok(db.execute("UPDATE v5_oprf_limits SET attempts=-1, token_hash=zeroblob(32) WHERE handle=?1 AND attempts>=0", params![handle.as_slice()])? == 1)
 }
 #[cfg(test)]
 mod tests {
@@ -107,6 +137,9 @@ mod tests {
         let token = [3; 32];
         provision(&db, &h, &token).unwrap();
         provision(&db, &h2, &token).unwrap();
+        assert!(bind_seed(&mut db, &[4; 32]).unwrap());
+        assert!(bind_seed(&mut db, &[4; 32]).unwrap());
+        assert!(!bind_seed(&mut db, &[5; 32]).unwrap());
         let evaluator = Evaluator::from_seed(&[4; 32]).unwrap();
         let element = hex("609a0ae68c15a3cf6903766461307e5c8bb2f95e7e6550e1ffa2dc99e412803c");
         assert!(evaluator
@@ -144,6 +177,13 @@ mod tests {
             .is_none());
         assert!(evaluator
             .evaluate(&mut db, &h2, &token, &element, 102)
+            .unwrap()
+            .is_none());
+        assert!(revoke(&db, &h2).unwrap());
+        assert!(!revoke(&db, &h2).unwrap());
+        assert!(provision(&db, &h2, &token).is_err());
+        assert!(evaluator
+            .evaluate(&mut db, &h2, &token, &element, 100000)
             .unwrap()
             .is_none());
     }

@@ -22,6 +22,7 @@ mod ws;
 
 /// Experimental v5 primitives, not yet connected to the service.
 pub mod v5;
+mod v5_service;
 
 /// Experimental, unexposed OPRF evaluator.
 pub mod oprf_v5;

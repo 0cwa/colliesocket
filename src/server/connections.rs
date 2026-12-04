@@ -56,6 +56,20 @@ pub async fn run() {
                     active.insert(id.clone(),(digest,current,handle));
                     jobs.push(async move{let _=Abortable::new(connection_loop(co,encrypted_mode,private_generation),registration).await;(id,current)}.boxed_local());
                 }
+                if let Some(registry) = crate::v5_service::global() {
+                    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+                    for route in registry.snapshot() {
+                        let id = format!("v5:{}", URL_SAFE_NO_PAD.encode(route.handle.0));
+                        let mut digest = [0u8;32]; digest[..8].copy_from_slice(&route.generation.to_be_bytes());
+                        wanted.insert(id.clone(), digest);
+                        if active.get(&id).is_some_and(|(old,_,_)| old == &digest) { continue; }
+                        if let Some((_,_,handle)) = active.remove(&id) { handle.abort(); }
+                        let (handle, registration) = AbortHandle::new_pair();
+                        generation = generation.wrapping_add(1); let current = generation;
+                        active.insert(id.clone(), (digest,current,handle));
+                        jobs.push(async move { let _ = Abortable::new(v5_connection_loop(route), registration).await; (id,current) }.boxed_local());
+                    }
+                }
                 active.retain(|id,(digest,_,handle)|if wanted.get(id)==Some(digest){true}else{handle.abort();false});
             },
             Some((id,finished))=jobs.next(),if !jobs.is_empty()=>{
@@ -111,6 +125,22 @@ async fn connection_loop(co: Connection, encrypted_mode: bool, private_generatio
         },
         _=metrics=>log::warn!("signal_metrics_channel_closed"),
     }
+}
+async fn v5_connection_loop(route: crate::v5_service::Route) {
+    let Ok(mut socket) = SignalWebSocket::new_v5(&route) else {
+        log::warn!("signal_connection_configuration_failed");
+        return;
+    };
+    let metrics = set_metrics(&mut socket);
+    METRICS.connections.inc();
+    struct ConnectionMetric;
+    impl Drop for ConnectionMetric {
+        fn drop(&mut self) {
+            METRICS.connections.dec();
+        }
+    }
+    let _metric = ConnectionMetric;
+    tokio::select! { _ = socket.connection_loop() => {}, _ = metrics => log::warn!("signal_metrics_channel_closed") }
 }
 fn set_metrics(socket: &mut SignalWebSocket) -> impl Future<Output = ()> {
     // futures mpsc has one reserved slot per retained sender:31+1=32.

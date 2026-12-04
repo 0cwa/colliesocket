@@ -62,6 +62,7 @@ impl Resolve for ResolveNothing {
 
 enum Payload {
     Encrypted(Vec<u8>),
+    EncryptedV5(Vec<u8>),
     LegacyWake,
 }
 impl Payload {
@@ -69,8 +70,13 @@ impl Payload {
         if !(1..=300).contains(&ttl) {
             return Err(eyre!(Error::InvalidTtl));
         }
-        if let Self::Encrypted(body) = self {
-            if body.len() != 4096
+        let encrypted = match self {
+            Self::Encrypted(body) => Some((body, 4096)),
+            Self::EncryptedV5(body) => Some((body, 231)),
+            Self::LegacyWake => None,
+        };
+        if let Some((body, expected)) = encrypted {
+            if body.len() != expected
                 || body[16..20] != 4096_u32.to_be_bytes()
                 || body[20] != 65
                 || body[21] != 4
@@ -90,6 +96,18 @@ pub async fn post_encrypted_if(
     current: impl FnOnce() -> Result<bool, &'static str>,
 ) -> Result<Option<reqwest::Response>> {
     let payload = Payload::Encrypted(body);
+    payload.validate(ttl)?;
+    post_configured(url, payload, ttl, current).await
+}
+
+/// V5 carries a 128-byte encrypted wake inside a fixed 231-byte Web Push record.
+pub async fn post_v5_encrypted_if(
+    url: Url,
+    body: Vec<u8>,
+    ttl: u32,
+    current: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<Option<reqwest::Response>> {
+    let payload = Payload::EncryptedV5(body);
     payload.validate(ttl)?;
     post_configured(url, payload, ttl, current).await
 }
@@ -199,7 +217,7 @@ async fn post_with_guard(
         .header("TTL", ttl)
         .header("Urgency", "normal");
     request = match payload {
-        Payload::Encrypted(body) => request
+        Payload::Encrypted(body) | Payload::EncryptedV5(body) => request
             .header("Content-Type", "application/octet-stream")
             .header("Content-Encoding", "aes128gcm")
             .body(body),
@@ -657,6 +675,20 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
     }
+    #[test]
+    fn v5_frame_uses_only_the_fixed_web_push_record_shape() {
+        let keys = colliesocket_push::SubscriptionKeys::from_base64url(
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            "EBESExQVFhcYGRobHB0eHw",
+        ).unwrap();
+        let frame = crate::v5::seal_wake(&[7; 32], crate::v5::WakeKind::Wake).unwrap();
+        let body = keys.encrypt(&frame).unwrap();
+        assert_eq!(body.len(), 231);
+        assert!(Payload::EncryptedV5(body.clone()).validate(300).is_ok());
+        assert!(Payload::Encrypted(body).validate(300).is_err());
+        assert!(Payload::EncryptedV5(vec![0; 231]).validate(300).is_err());
+    }
+
     #[tokio::test]
     async fn errors_redact_endpoint_and_discard_reqwest_source() {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
