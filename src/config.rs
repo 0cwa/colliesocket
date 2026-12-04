@@ -45,6 +45,9 @@ struct Config {
     legacy_wake_until: i64,
     push_only: bool,
     ready_port: u16,
+    oprf_seed_file: Option<String>,
+    v5_key_file: Option<String>,
+    v5_min_valid_epoch: u64,
 }
 
 impl Debug for Config {
@@ -89,6 +92,9 @@ impl Default for Config {
             legacy_wake_until: 0,
             push_only: false,
             ready_port: 8021,
+            oprf_seed_file: None,
+            v5_key_file: None,
+            v5_min_valid_epoch: 1,
         }
     }
 }
@@ -100,6 +106,18 @@ fn get_cfg() -> &'static Config {
 /// Get db filename
 pub fn get_db() -> &'static str {
     &get_cfg().db
+}
+
+pub fn get_v5_min_valid_epoch() -> u64 {
+    get_cfg().v5_min_valid_epoch
+}
+
+pub fn get_v5_key_file() -> Option<&'static str> {
+    get_cfg().v5_key_file.as_deref()
+}
+
+pub fn get_oprf_seed_file() -> Option<&'static str> {
+    get_cfg().oprf_seed_file.as_deref()
 }
 
 pub fn get_host() -> &'static str {

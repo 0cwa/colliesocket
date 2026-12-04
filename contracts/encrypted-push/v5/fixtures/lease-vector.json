@@ -1,0 +1,6 @@
+{
+  "bootstrap_key": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8",
+  "boot": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8",
+  "payload_utf8": "{\"handle\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"account_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"device_id\":2,\"password\":\"synthetic-password\",\"endpoint\":\"https://push.example.test/device\",\"p256dh\":\"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4\",\"auth\":\"EBESExQVFhcYGRobHB0eHw\",\"wake_key\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8\",\"lease_key\":\"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8\",\"epoch\":3,\"sequence\":7,\"ttl\":300}",
+  "tag": "dxub9LtESNNh2CS8u__Q7QnFBrJPfvYsQbsTh8Y2_qQ"
+}

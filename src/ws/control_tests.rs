@@ -237,8 +237,9 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 /// Independent OpenSSL RFC8291 receiver, not the production sender library.
-fn decrypt_push(body: &[u8], receiver: &PKey<Private>, auth: &[u8; 16]) -> Option<Value> {
-    if body.len() != 4096 || body[16..20] != 4096u32.to_be_bytes() || body[20] != 65 {
+fn decrypt_webpush(body: &[u8], receiver: &PKey<Private>, auth: &[u8; 16]) -> Option<Vec<u8>> {
+    if !matches!(body.len(), 231 | 4096) || body[16..20] != 4096u32.to_be_bytes() || body[20] != 65
+    {
         return None;
     }
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).ok()?;
@@ -261,14 +262,18 @@ fn decrypt_push(body: &[u8], receiver: &PKey<Private>, auth: &[u8; 16]) -> Optio
         &cek[..16],
         Some(&nonce[..12]),
         &[],
-        &body[86..4080],
-        &body[4080..],
+        &body[86..body.len() - 16],
+        &body[body.len() - 16..],
     )
     .ok()?;
     if plaintext.last() != Some(&2) {
         return None;
     }
-    serde_json::from_slice(&plaintext[..plaintext.len() - 1]).ok()
+    Some(plaintext[..plaintext.len() - 1].to_vec())
+}
+
+fn decrypt_push(body: &[u8], receiver: &PKey<Private>, auth: &[u8; 16]) -> Option<Value> {
+    serde_json::from_slice(&decrypt_webpush(body, receiver, auth)?).ok()
 }
 
 struct CapturedPush {
@@ -356,7 +361,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     fs::write(
         &config_path,
         format!(
-            "db = {:?}\nallowed_endpoints = [{origin:?}]\nallowed_uuids = [{ACCOUNT:?}]\n",
+            "db = {:?}\nallowed_endpoints = [{origin:?}]\nallowed_uuids = [{ACCOUNT:?}, \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"]\n",
             directory.0.join("state.sqlite").to_str().unwrap()
         ),
     )
@@ -711,4 +716,244 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     .expect("replacement socket session timed out");
     assert_eq!(subscription().endpoint, after_private_endpoint);
     assert_eq!(queued(), 0);
+
+    // Exercise the real v5 websocket callback and checked HTTP transport with
+    // independently decrypted Web Push and inner wake frames.
+    let registry = Arc::new(crate::v5_service::Registry::new([9; 32], 1, None).unwrap());
+    let boot = URL_SAFE_NO_PAD.decode(registry.boot()).unwrap();
+    let v5_receiver = receiver();
+    let v5_auth = [8; 16];
+    let wake_key = [7; 32];
+    let import = serde_json::to_vec(&json!({
+        "handle": URL_SAFE_NO_PAD.encode([6;32]), "account_id": ACCOUNT, "device_id": 2,
+        "password": PASSWORD, "endpoint": format!("{origin}/v5"),
+        "p256dh": URL_SAFE_NO_PAD.encode(public_key(&v5_receiver)),
+        "auth": URL_SAFE_NO_PAD.encode(v5_auth), "wake_key": URL_SAFE_NO_PAD.encode(wake_key),
+        "lease_key": URL_SAFE_NO_PAD.encode([4;32]), "epoch": 1, "sequence": 1, "ttl": 60
+    }))
+    .unwrap();
+    let mut signed = b"CollieSocket-v5-lease".to_vec();
+    signed.extend_from_slice(&boot);
+    signed.extend_from_slice(&import);
+    let mut request = hmac(&[9; 32], &signed);
+    request.extend_from_slice(&import);
+    let before = snapshot();
+    registry.import(&request).await.unwrap();
+    let route = registry.snapshot().pop().unwrap();
+    crate::v5_service::install_global(registry.clone()).unwrap();
+    let mut socket = LocalSignal {
+        inner: SignalWebSocket::new_v5(&route).unwrap(),
+        url: format!("ws://{}/", signal.local_addr().unwrap()),
+    };
+    let v5_server = async {
+        let (stream, _) = signal.accept().await.unwrap();
+        let mut peer = accept_async(stream).await.unwrap();
+        send(&mut peer, 90, b"opaque message".to_vec(), true).await;
+        ack(&mut peer, 90).await;
+        let mut first_body: Option<Vec<u8>> = None;
+        for attempt in 0..2 {
+            let (mut stream, _) = timeout(Duration::from_secs(5), provider.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index + 4;
+                }
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            };
+            while bytes.len() < header_end + 231 {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            assert!(String::from_utf8_lossy(&bytes[..header_end]).starts_with("POST /v5 "));
+            let frame: [u8; 128] =
+                decrypt_webpush(&bytes[header_end..header_end + 231], &v5_receiver, &v5_auth)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            assert_eq!(
+                crate::v5::open_wake(&wake_key, &frame),
+                Some(crate::v5::WakeKind::Wake)
+            );
+            let body = bytes[header_end..header_end + 231].to_vec();
+            if let Some(first) = &first_body {
+                assert_eq!(first, &body);
+            } else {
+                first_body = Some(body);
+            }
+            let response = if attempt == 0 {
+                b"HTTP/1.1 503 Retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+            } else {
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .as_slice()
+            };
+            stream.write_all(response).await.unwrap();
+        }
+        let _ = peer.close(None).await;
+    };
+    let _ = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            socket.connect(native_tls::TlsConnector::new().unwrap()),
+            v5_server
+        )
+    })
+    .await
+    .expect("v5 signal wake timed out");
+    assert_eq!(snapshot(), before);
+
+    // Replacing a lease after a failed attempt fences the old generation's
+    // scheduled retry before a second HTTP request can be sent.
+    let mut next: Value = serde_json::from_slice(&import).unwrap();
+    next["sequence"] = json!(2);
+    next["wake_key"] = json!(URL_SAFE_NO_PAD.encode([10; 32]));
+    let next = serde_json::to_vec(&next).unwrap();
+    let mut signed = b"CollieSocket-v5-lease".to_vec();
+    signed.extend_from_slice(&boot);
+    signed.extend_from_slice(&next);
+    let mut next_request = hmac(&[4; 32], &signed);
+    next_request.extend_from_slice(&next);
+    let replace_during_retry = async {
+        let (mut stream, _) = timeout(Duration::from_secs(5), provider.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break index + 4;
+            }
+            let mut chunk = [0; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&chunk[..n]);
+        };
+        while bytes.len() < header_end + 231 {
+            let mut chunk = [0; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 503 Retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        registry.import(&next_request).await.unwrap();
+        assert!(timeout(Duration::from_secs(2), provider.accept())
+            .await
+            .is_err());
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            registry.send(route.handle, route.generation),
+            replace_during_retry
+        )
+    })
+    .await
+    .expect("v5 lease replacement test timed out");
+    assert!(!result.unwrap());
+    assert_eq!(snapshot(), before);
+
+    // Two accounts share exactly one push subscription. The distributor sees
+    // equal-size requests to the same path; after Web Push decryption each
+    // frame authenticates under precisely one account's wake key.
+    let mut other: Value = serde_json::from_slice(&import).unwrap();
+    other["handle"] = json!(URL_SAFE_NO_PAD.encode([12; 32]));
+    other["account_id"] = json!("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    other["wake_key"] = json!(URL_SAFE_NO_PAD.encode([13; 32]));
+    other["lease_key"] = json!(URL_SAFE_NO_PAD.encode([14; 32]));
+    let other = serde_json::to_vec(&other).unwrap();
+    let mut signed = b"CollieSocket-v5-lease".to_vec();
+    signed.extend_from_slice(&boot);
+    signed.extend_from_slice(&other);
+    let mut request = hmac(&[9; 32], &signed);
+    request.extend_from_slice(&other);
+    registry.import(&request).await.unwrap();
+    let routes = registry.snapshot();
+    let a = routes
+        .iter()
+        .find(|r| r.handle == crate::v5::Handle([6; 32]))
+        .unwrap();
+    let b = routes
+        .iter()
+        .find(|r| r.handle == crate::v5::Handle([12; 32]))
+        .unwrap();
+    assert_eq!(a.endpoint, b.endpoint);
+    let receive_both = async {
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = timeout(Duration::from_secs(5), provider.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index + 4;
+                }
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            };
+            while bytes.len() < header_end + 231 {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            assert!(String::from_utf8_lossy(&bytes[..header_end]).starts_with("POST /v5 "));
+            let frame: [u8; 128] =
+                decrypt_webpush(&bytes[header_end..header_end + 231], &v5_receiver, &v5_auth)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            frames.push(frame);
+            stream
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        }
+        frames
+    };
+    let (a_result, b_result, frames) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            registry.send(a.handle, a.generation),
+            registry.send(b.handle, b.generation),
+            receive_both
+        )
+    })
+    .await
+    .expect("multi-account delivery timed out");
+    assert!(a_result.unwrap() && b_result.unwrap());
+    let mut a_wakes = 0;
+    let mut b_wakes = 0;
+    for frame in &frames {
+        match (
+            crate::v5::open_wake(&[10; 32], frame),
+            crate::v5::open_wake(&[13; 32], frame),
+        ) {
+            (Some(crate::v5::WakeKind::Wake), None) => a_wakes += 1,
+            (None, Some(crate::v5::WakeKind::Wake)) => b_wakes += 1,
+            _ => panic!("a wake did not authenticate under exactly one account key"),
+        }
+    }
+    assert_eq!((a_wakes, b_wakes), (1, 1));
+    assert_eq!(snapshot(), before);
+    let persisted_b: i64 = database()
+        .query_row(
+            "SELECT count(*) FROM connections WHERE uuid=?1",
+            ["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted_b, 0);
 }

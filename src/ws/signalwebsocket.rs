@@ -84,6 +84,7 @@ pub struct SignalWebSocket {
     // Private imports replace it; control updates only replace the endpoint.
     private_generation: Option<String>,
     encrypted_mode: bool,
+    v5_route: Option<(crate::v5::Handle, u64)>,
     creds: String,
     push_endpoint: url::Url,
     pub channels: Channels,
@@ -147,12 +148,26 @@ impl SignalWebSocket {
             current_endpoint: Mutex::new(raw_endpoint.to_owned()),
             private_generation,
             encrypted_mode,
+            v5_route: None,
             creds: format!("{uuid}.{device_id}:{password}"),
             push_endpoint,
             channels: Channels::none(),
             push_instant: Arc::new(Mutex::new(now.checked_sub(PUSH_TIMEOUT).unwrap_or(now))),
             last_keepalive: Arc::new(Mutex::new(now)),
         })
+    }
+
+    pub(crate) fn new_v5(route: &crate::v5_service::Route) -> Result<Self> {
+        let mut socket = Self::new(
+            &route.account_id,
+            route.device_id,
+            &route.password,
+            &route.endpoint,
+            true,
+            Some("v5".to_owned()),
+        )?;
+        socket.v5_route = Some((route.handle, route.generation));
+        Ok(socket)
     }
 
     pub async fn connection_loop(&mut self) -> Result<()> {
@@ -262,7 +277,10 @@ impl SignalWebSocket {
     }
 
     async fn apply_control(&self, bytes: &[u8]) -> Result<()> {
-        if !self.encrypted_mode || !config::is_uuid_valid(&self.original.uuid) {
+        if self.v5_route.is_some()
+            || !self.encrypted_mode
+            || !config::is_uuid_valid(&self.original.uuid)
+        {
             return Ok(());
         }
         let co = self.current_connection()?;
@@ -404,7 +422,15 @@ impl SignalWebSocket {
             .push_instant
             .lock()
             .map_err(|_| eyre!("state_unavailable"))? = Instant::now();
-        let attempted = if self.encrypted_mode {
+        let attempted = if let Some((handle, generation)) = self.v5_route {
+            match crate::v5_service::global() {
+                Some(registry) => registry
+                    .send(handle, generation)
+                    .await
+                    .map_err(|_| eyre!("push_enqueue_failed"))?,
+                None => false,
+            }
+        } else if self.encrypted_mode {
             // The guard atomically verifies the original connection tuple before
             // enqueueing. False means this socket is obsolete; never downgrade.
             push::enqueue_for_connection(
@@ -433,7 +459,7 @@ impl SignalWebSocket {
     }
 
     async fn push_delivery_check(&self) -> Result<()> {
-        if !self.encrypted_mode {
+        if self.v5_route.is_some() || !self.encrypted_mode {
             return Ok(());
         }
         {
