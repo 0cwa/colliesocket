@@ -1977,6 +1977,7 @@ dependencies = [
  "base64",
  "clap",
  "colliesocket-push",
+ "curve25519-dalek",
  "directories",
  "env_logger",
  "eyre",

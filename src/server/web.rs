@@ -31,13 +31,11 @@ async fn oprf_evaluate(
     state: &State<OprfState>,
     body: Data<'_>,
 ) -> Result<Vec<u8>, rocket::http::Status> {
-    let bytes = body
-        .open(97.bytes())
-        .into_bytes()
-        .await
-        .map_err(|_| rocket::http::Status::ServiceUnavailable)?;
-    let mut output = [0u8; 32];
-    openssl::rand::rand_bytes(&mut output).map_err(|_| rocket::http::Status::ServiceUnavailable)?;
+    let mut output =
+        crate::oprf_v5::dummy_response().map_err(|_| rocket::http::Status::ServiceUnavailable)?;
+    let Ok(bytes) = body.open(97.bytes()).into_bytes().await else {
+        return Ok(output.to_vec());
+    };
     if bytes.is_complete() && bytes.value.len() == 96 {
         let data = bytes.value;
         let handle: [u8; 32] = data[0..32].try_into().unwrap();
@@ -58,11 +56,11 @@ async fn oprf_evaluate(
                 .evaluate(&mut db, &handle, &token, &point, crate::push::now())
                 .map_err(|_| ())
         })
-        .await
-        .map_err(|_| rocket::http::Status::ServiceUnavailable)?
-        .map_err(|_| rocket::http::Status::ServiceUnavailable)?;
-        if let Some(result) = result {
-            output = result;
+        .await;
+        match result {
+            Ok(Ok(Some(result))) => output = result,
+            Ok(Ok(None)) => {}
+            _ => log::warn!("oprf_evaluation_unavailable"),
         }
     }
     Ok(output.to_vec())
@@ -187,8 +185,22 @@ mod tests {
         for body in [request, vec![0; 96], vec![0; 5]] {
             let response = client.post("/v5/oprf/evaluate").body(body).dispatch().await;
             assert_eq!(response.status(), Status::Ok);
-            assert_eq!(response.into_bytes().await.unwrap().len(), 32);
+            let response = response.into_bytes().await.unwrap();
+            assert_eq!(response.len(), 32);
+            assert!(
+                voprf::EvaluationElement::<voprf::Ristretto255>::deserialize(&response).is_ok()
+            );
         }
+        let db = crate::push_store::open_state_connection(&path).unwrap();
+        db.execute("DROP TABLE v5_oprf_limits", []).unwrap();
+        drop(db);
+        let response = client
+            .post("/v5/oprf/evaluate")
+            .body(vec![1; 96])
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        assert_eq!(response.into_bytes().await.unwrap().len(), 32);
         drop(client);
         std::fs::remove_dir_all(dir).unwrap();
     }

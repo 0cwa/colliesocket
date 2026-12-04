@@ -3,6 +3,21 @@ use openssl::{memcmp, sha::sha256};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use voprf::{BlindedElement, OprfServer, Ristretto255};
 
+/// A fresh valid non-identity group element for rejected requests.
+/// Random 32-byte strings are distinguishable because many are invalid points.
+pub fn dummy_response() -> Result<[u8; 32], &'static str> {
+    loop {
+        let mut uniform = [0u8; 64];
+        openssl::rand::rand_bytes(&mut uniform).map_err(|_| "random_unavailable")?;
+        let encoded = curve25519_dalek::ristretto::RistrettoPoint::from_uniform_bytes(&uniform)
+            .compress()
+            .to_bytes();
+        if encoded != [0; 32] {
+            return Ok(encoded);
+        }
+    }
+}
+
 pub struct Evaluator {
     server: OprfServer<Ristretto255>,
 }
@@ -115,6 +130,14 @@ mod tests {
             *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
         }
         out
+    }
+    #[test]
+    fn dummy_responses_are_valid_fresh_evaluation_elements() {
+        let a = dummy_response().unwrap();
+        let b = dummy_response().unwrap();
+        assert_ne!(a, b);
+        assert!(voprf::EvaluationElement::<Ristretto255>::deserialize(&a).is_ok());
+        assert!(voprf::EvaluationElement::<Ristretto255>::deserialize(&b).is_ok());
     }
     #[test]
     fn rfc9497_vector() {
