@@ -719,7 +719,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
 
     // Exercise the real v5 websocket callback and checked HTTP transport with
     // independently decrypted Web Push and inner wake frames.
-    let registry = Arc::new(crate::v5_service::Registry::new([9; 32]).unwrap());
+    let registry = Arc::new(crate::v5_service::Registry::new([9; 32], 1, None).unwrap());
     let boot = URL_SAFE_NO_PAD.decode(registry.boot()).unwrap();
     let v5_receiver = receiver();
     let v5_auth = [8; 16];

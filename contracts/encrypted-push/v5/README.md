@@ -2,8 +2,8 @@
 
 V5 adds in-memory multi-account bridge leases and fixed-size encrypted wakes.
 V1–v4 and pairing/v1 are unchanged. V5 is experimental: clients, migrations,
-replay protection across the complete device lifecycle, durable epoch rollback
-protection, and a security review are not yet provided. Do not treat this draft
+rollback-resistant storage across the complete device lifecycle, and a
+security review are not yet provided. Do not treat this draft
 as a frozen interoperability contract.
 
 ## Privacy and operation
@@ -36,7 +36,8 @@ Each new account uses independent random 32-byte handle, lease key and wake
 key. The handle is an opaque identifier, not an account identifier.
 
 `GET /v5/boot` returns JSON with `boot`, the unpadded base64url encoding of a
-fresh random 32-byte challenge chosen on each server start. Send `POST
+fresh random 32-byte challenge chosen on each server start, and the integer
+`min_valid_epoch`, the server-wide epoch floor. Send `POST
 /v5/lease` with a binary body of a 32-byte HMAC-SHA256 tag followed by a UTF-8
 JSON object, at most 8192 bytes total. HMAC input is the ASCII bytes
 `CollieSocket-v5-lease`, followed by the decoded boot challenge, followed by
@@ -54,7 +55,7 @@ The strict JSON object contains exactly these members:
 | `handle`, `wake_key`, `lease_key` | Canonical unpadded base64url of 32 bytes each. |
 | `account_id`, `device_id`, `password` | Signal linked-device credentials; UUID is canonical lowercase, device ID is positive, password is 1–256 printable non-space ASCII bytes. |
 | `endpoint`, `p256dh`, `auth` | UnifiedPush endpoint and RFC 8291 subscription keys, validated using the existing endpoint policy and canonical key rules. |
-| `epoch`, `sequence` | Positive unsigned 64-bit integers. Within this server process, an update must increase the epoch or increase the sequence at the same epoch. |
+| `epoch`, `sequence` | Positive unsigned 64-bit integers. Epoch must meet the server-wide floor. Within this server process, an update must increase the epoch or increase the sequence at the same epoch. |
 | `ttl` | Integer lease duration in seconds, 1–3600. |
 
 Success returns 204; invalid, unauthenticated, stale or policy-rejected input
@@ -65,13 +66,26 @@ the destination and before sending. A request already authorized can finish
 in flight. The server retries transient provider failures at most twice in
 memory, rechecking the lease on each attempt. It honors Retry-After up to five
 seconds; longer delays, process restarts and lease expiry discard the wake.
-The registry remembers up to 4096 handles and their replay counters
-in RAM until process exit, including expired handles. A restart changes the
-challenge and rejects captured requests from earlier boots, but resets the
-server's epoch floor. A client must reprovision through the operator bootstrap
-path after restart. An authorized bootstrap holder can submit an older epoch
-with a new challenge; durable per-handle epoch rollback protection remains
-unimplemented. These limits prevent a stronger revocation claim.
+The registry remembers up to 4096 handles and their replay counters in RAM
+until process exit, including expired handles. A restart changes the challenge
+and rejects captured requests from earlier boots. A client must reprovision
+through the operator bootstrap path after restart.
+
+The operator may set `v5_min_valid_epoch` (or `MOLLY_V5_MIN_VALID_EPOCH`) to a
+positive integer up to 9223372036854775807; the default is 1. The server stores
+one server-wide floor in SQLite, without account identifiers or per-account
+history. At startup it atomically raises the stored floor to the configured
+value, and refuses to start if the configuration would lower it. Raising the
+floor requires a restart and invalidates **all** leases below that floor, so
+coordinate every affected device before raising it. Linux v5 startup holds an
+exclusive advisory lock on the protected database inode: a second v5 server
+using that database fails to start. Use a local filesystem; do not replace the
+database inode while the server is running. V5 startup fails on platforms
+without this Linux lock. Restoring an older database can lower the stored floor,
+and an authorized bootstrap holder can submit an older per-account epoch that
+still meets the global floor. A rollback-resistant external authority and
+per-account rollback protection remain unimplemented; do not interpret this
+server-wide floor as a duress revocation mechanism.
 
 ## Wake frame
 
@@ -81,10 +95,20 @@ AES-256-GCM ciphertext and 16-byte tag. AAD is ASCII
 the other 99 bytes are random. Generate a fresh independent wake key for each
 lease, including after server restart; a client must reject repeated nonces
 for the key for its entire lifetime and discard its replay cache only when it
-destroys the key. The Rust `WakeReplayGuard` offers a bounded in-memory guard
-that fails closed at capacity; it cannot survive process restart, so clients
-must persist equivalent state or destroy the key before recreating the guard.
-Clients must reject invalid tags and unknown kinds. Random
+destroys the key. The Rust `WakeReplayGuard` fails closed at capacity. Its
+`accept_persisted` operation invokes the caller's atomic durable write before
+returning a wake. On write failure it retains the nonce in memory and returns
+an error: the caller must destroy the key or durably persist the current
+snapshot before restart. Store the snapshot with the account's private state.
+
+A snapshot is ASCII `CollieSocket-v5-replay` followed by byte `01`, a
+four-byte big-endian nonce count, that many lexicographically sorted distinct
+12-byte nonces, and a 32-byte HMAC-SHA256 over all preceding bytes using the
+wake key. A snapshot holds at most 100000 nonces. Restore verifies its exact
+length, order, capacity and tag before accepting it. It rejects a different
+key, but cannot detect restoration of an older valid snapshot; clients need
+rollback-resistant storage or must destroy the key when rollback cannot be
+excluded. Clients must reject invalid tags and unknown kinds. Random
 nonce uniqueness is probabilistic; keep the lease and key lifetime bounded.
 
 For UnifiedPush, the frame is encrypted again as a single RFC 8291

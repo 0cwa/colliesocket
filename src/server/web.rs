@@ -67,7 +67,7 @@ async fn oprf_evaluate(
 }
 #[get("/v5/boot")]
 fn v5_boot(registry: &State<std::sync::Arc<crate::v5_service::Registry>>) -> Json<Value> {
-    Json(json!({"boot": registry.boot()}))
+    Json(json!({"boot": registry.boot(), "min_valid_epoch": registry.min_epoch()}))
 }
 #[post("/v5/lease", data = "<body>")]
 async fn v5_lease(
@@ -97,14 +97,6 @@ pub async fn launch() -> Result<(), &'static str> {
     let mut app = rocket::build()
         .configure(figment)
         .mount("/", routes![index, discover]);
-    if let Some(path) = config::get_v5_key_file() {
-        let key = crate::enrollment::read_protected_file(std::path::Path::new(path), 32)
-            .map_err(|_| "invalid_v5_key")?;
-        let key: [u8; 32] = key.try_into().map_err(|_| "invalid_v5_key")?;
-        let registry = std::sync::Arc::new(crate::v5_service::Registry::new(key)?);
-        crate::v5_service::install_global(registry.clone())?;
-        app = app.manage(registry).mount("/", routes![v5_boot, v5_lease]);
-    }
     if let Some(path) = config::get_oprf_seed_file() {
         let seed = crate::enrollment::read_protected_file(std::path::Path::new(path), 32)
             .map_err(|_| "invalid_oprf_seed")?;
@@ -124,6 +116,27 @@ pub async fn launch() -> Result<(), &'static str> {
                 db: db_path.to_owned(),
             })
             .mount("/", routes![oprf_evaluate]);
+    }
+    if let Some(path) = config::get_v5_key_file() {
+        let key = crate::enrollment::read_protected_file(std::path::Path::new(path), 32)
+            .map_err(|_| "invalid_v5_key")?;
+        let key: [u8; 32] = key.try_into().map_err(|_| "invalid_v5_key")?;
+        let exclusive_lock =
+            crate::v5_service::acquire_exclusive_lock(std::path::Path::new(config::get_db()))?;
+        let mut db =
+            crate::push_store::open_state_connection(std::path::Path::new(config::get_db()))
+                .map_err(|_| "state_unavailable")?;
+        db.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "state_unavailable")?;
+        let floor =
+            crate::v5_service::enforce_epoch_floor(&mut db, config::get_v5_min_valid_epoch())?;
+        let registry = std::sync::Arc::new(crate::v5_service::Registry::new(
+            key,
+            floor,
+            Some(exclusive_lock),
+        )?);
+        crate::v5_service::install_global(registry.clone())?;
+        app = app.manage(registry).mount("/", routes![v5_boot, v5_lease]);
     }
     app.launch()
         .await

@@ -89,6 +89,27 @@ allowed_endpoints = ["https://8.8.8.8"]
             child.wait(timeout=5)
             raise RuntimeError("server failed to start")
         process, boot = start()
+        # A second v5 service must not advance the shared floor behind the
+        # first service's in-memory registry.
+        duplicate_config = directory / "duplicate.toml"
+        duplicate_port, duplicate_ready = port(), port()
+        while duplicate_port in (web_port, ready_port) or duplicate_ready in (web_port, ready_port, duplicate_port):
+            duplicate_port, duplicate_ready = port(), port()
+        lines = config.read_text().splitlines()
+        lines = [f"port = {duplicate_port}" if line.startswith("port = ") else
+                 f"ready_port = {duplicate_ready}" if line.startswith("ready_port = ") else line
+                 for line in lines]
+        duplicate_config.write_text("\n".join(lines) + "\nv5_min_valid_epoch = 2\n")
+        os.chmod(duplicate_config, 0o600)
+        duplicate = subprocess.Popen([str(BIN), "--config", str(duplicate_config), "server"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        try:
+            assert duplicate.wait(timeout=10) != 0
+        finally:
+            if duplicate.poll() is None:
+                duplicate.terminate(); duplicate.wait(timeout=10)
+        with sqlite3.connect(directory / "state/db") as db:
+            assert db.execute("SELECT floor FROM v5_epoch_floor").fetchall() == [(1,)]
         fixture = json.loads((ROOT / "contracts/encrypted-push/v4/fixtures/receiver.json").read_text())
         sub = fixture["subscription"]
         obj = {"handle": b64(b"h" * 32), "account_id": fixture["account_id"], "device_id": 2,
@@ -137,7 +158,25 @@ allowed_endpoints = ["https://8.8.8.8"]
         process, new_boot = start()
         assert new_boot != boot
         assert request(url + "/v5/lease", mac + payload)[0] == 400
-        print("PASS: v5 lease authentication, replay rejection, restart challenge, no persisted accounts and OPRF response shape")
+        process.terminate(); process.wait(timeout=10); process = None
+        original_config = config.read_text()
+        config.write_text(original_config + "v5_min_valid_epoch = 2\n")
+        process, floor_boot = start()
+        assert json.loads(request(url + "/v5/boot")[1])["min_valid_epoch"] == 2
+        below = json.dumps(dict(obj, epoch=1, sequence=3), separators=(",", ":")).encode()
+        below_mac = hmac.new(key, b"CollieSocket-v5-lease" + floor_boot + below, hashlib.sha256).digest()
+        assert request(url + "/v5/lease", below_mac + below)[0] == 400
+        current = json.dumps(dict(obj, epoch=2, sequence=1), separators=(",", ":")).encode()
+        current_mac = hmac.new(key, b"CollieSocket-v5-lease" + floor_boot + current, hashlib.sha256).digest()
+        assert request(url + "/v5/lease", current_mac + current)[0] == 204
+        with sqlite3.connect(directory / "state/db") as db:
+            assert db.execute("SELECT floor FROM v5_epoch_floor").fetchall() == [(2,)]
+        process.terminate(); process.wait(timeout=10); process = None
+        config.write_text(original_config)
+        failed = subprocess.run([str(BIN), "--config", str(config), "server"], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        assert failed.returncode != 0
+        print("PASS: v5 leases, restart and durable epoch floor, no persisted accounts and OPRF response shape")
     finally:
         if process is not None:
             process.terminate()

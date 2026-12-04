@@ -1748,7 +1748,7 @@ pub(crate) fn open_state_connection(path: &Path) -> Result<Connection> {
 }
 
 #[cfg(unix)]
-fn protected_state_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
+pub(crate) fn protected_state_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     let bad = |_| StoreError::UnsafeStatePath;
@@ -1808,7 +1808,7 @@ fn protected_state_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
     Ok(Some(file))
 }
 #[cfg(not(unix))]
-fn protected_state_file(_: &Path, _: bool) -> Result<Option<fs::File>> {
+pub(crate) fn protected_state_file(_: &Path, _: bool) -> Result<Option<fs::File>> {
     Err(StoreError::UnsafeStatePath)
 }
 

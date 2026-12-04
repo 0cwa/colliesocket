@@ -59,7 +59,62 @@ struct Records {
 pub struct Registry {
     boot: [u8; 32],
     key: [u8; 32],
+    min_epoch: u64,
+    // Keep the database flock held until the v5 server exits.
+    _exclusive_lock: Option<std::fs::File>,
     records: Mutex<Records>,
+}
+/// Linux flock is independent of SQLite's fcntl locks. Holding it on the
+/// already protected database inode prevents two v5 servers from using
+/// different in-memory floors against the same database.
+#[cfg(target_os = "linux")]
+pub fn acquire_exclusive_lock(path: &std::path::Path) -> Result<std::fs::File, &'static str> {
+    use std::os::fd::AsRawFd;
+    let file = crate::push_store::protected_state_file(path, true)
+        .map_err(|_| "state_unavailable")?
+        .ok_or("state_unavailable")?;
+    // SAFETY: the File owns a valid descriptor for this call and is retained
+    // by the registry for the entire server lifetime.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("v5_already_running");
+    }
+    Ok(file)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn acquire_exclusive_lock(_: &std::path::Path) -> Result<std::fs::File, &'static str> {
+    Err("v5_lock_unsupported")
+}
+
+/// Persist one server-wide floor, never individual accounts or leases. A
+/// lower operator value fails closed; restoring an older DB is outside this
+/// protection and requires an external rollback-resistant authority.
+pub fn enforce_epoch_floor(
+    db: &mut rusqlite::Connection,
+    requested: u64,
+) -> Result<u64, &'static str> {
+    use rusqlite::{params, OptionalExtension, TransactionBehavior};
+    let value = i64::try_from(requested).map_err(|_| "invalid_v5_epoch")?;
+    if value <= 0 {
+        return Err("invalid_v5_epoch");
+    }
+    db.pragma_update(None, "synchronous", "FULL")
+        .map_err(|_| "state_unavailable")?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| "state_unavailable")?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS v5_epoch_floor (id INTEGER PRIMARY KEY CHECK(id=1), floor INTEGER NOT NULL CHECK(floor>0))").map_err(|_| "state_unavailable")?;
+    let old: Option<i64> = tx
+        .query_row("SELECT floor FROM v5_epoch_floor WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|_| "state_unavailable")?;
+    if old.is_some_and(|floor| floor <= 0 || floor > value) {
+        return Err("invalid_v5_epoch");
+    }
+    tx.execute("INSERT INTO v5_epoch_floor(id, floor) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET floor=excluded.floor", params![value]).map_err(|_| "state_unavailable")?;
+    tx.commit().map_err(|_| "state_unavailable")?;
+    Ok(requested)
 }
 fn decode32(s: &str) -> Option<[u8; 32]> {
     let v = URL_SAFE_NO_PAD.decode(s).ok()?;
@@ -82,17 +137,29 @@ fn sign(key: &[u8; 32], boot: &[u8; 32], bytes: &[u8]) -> Result<[u8; 32], &'sta
         .map_err(|_| "state_unavailable")
 }
 impl Registry {
-    pub fn new(key: [u8; 32]) -> Result<Self, &'static str> {
+    pub fn new(
+        key: [u8; 32],
+        min_epoch: u64,
+        exclusive_lock: Option<std::fs::File>,
+    ) -> Result<Self, &'static str> {
+        if min_epoch == 0 {
+            return Err("invalid_v5_epoch");
+        }
         let mut boot = [0; 32];
         openssl::rand::rand_bytes(&mut boot).map_err(|_| "state_unavailable")?;
         Ok(Self {
             boot,
             key,
+            min_epoch,
+            _exclusive_lock: exclusive_lock,
             records: Mutex::new(Records {
                 entries: HashMap::new(),
                 generation: 0,
             }),
         })
+    }
+    pub fn min_epoch(&self) -> u64 {
+        self.min_epoch
     }
     pub fn boot(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.boot)
@@ -123,7 +190,7 @@ impl Registry {
             || import.password.is_empty()
             || import.password.len() > 256
             || !import.password.bytes().all(|b| (33..=126).contains(&b))
-            || import.epoch == 0
+            || import.epoch < self.min_epoch
             || import.sequence == 0
             || import.ttl == 0
             || import.ttl > 3600
@@ -284,5 +351,27 @@ impl Registry {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn global_floor_advances_atomically_and_rejects_downgrades() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        assert_eq!(enforce_epoch_floor(&mut db, 0), Err("invalid_v5_epoch"));
+        assert_eq!(enforce_epoch_floor(&mut db, 1), Ok(1));
+        assert_eq!(enforce_epoch_floor(&mut db, 4), Ok(4));
+        assert_eq!(enforce_epoch_floor(&mut db, 2), Err("invalid_v5_epoch"));
+        assert_eq!(enforce_epoch_floor(&mut db, 4), Ok(4));
+        assert_eq!(
+            enforce_epoch_floor(&mut db, u64::MAX),
+            Err("invalid_v5_epoch")
+        );
+        let stored: i64 = db
+            .query_row("SELECT floor FROM v5_epoch_floor", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 4);
     }
 }
