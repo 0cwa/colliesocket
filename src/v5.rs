@@ -75,6 +75,7 @@ pub struct Leases {
 }
 struct Lease {
     key: [u8; 32],
+    wake_key: [u8; 32],
     epoch: u64,
     sequence: u64,
     expires: Instant,
@@ -91,6 +92,7 @@ impl Leases {
         &mut self,
         handle: Handle,
         key: [u8; 32],
+        wake_key: [u8; 32],
         epoch: u64,
         now: Instant,
         lifetime: Duration,
@@ -110,6 +112,7 @@ impl Leases {
             handle,
             Lease {
                 key,
+                wake_key,
                 epoch,
                 sequence: 0,
                 expires,
@@ -151,6 +154,22 @@ impl Leases {
         lease.sequence = sequence;
         lease.expires = expires;
         true
+    }
+    /// Create a wake only for an active route; delivery is the caller's job.
+    pub fn frame_for(
+        &self,
+        handle: Handle,
+        kind: WakeKind,
+        now: Instant,
+    ) -> Result<Option<[u8; FRAME_LEN]>, &'static str> {
+        match self
+            .entries
+            .get(&handle)
+            .filter(|lease| now < lease.expires)
+        {
+            Some(lease) => seal_wake(&lease.wake_key, kind).map(Some),
+            None => Ok(None),
+        }
     }
     pub fn contains(&self, handle: Handle, now: Instant) -> bool {
         self.entries.get(&handle).is_some_and(|v| now < v.expires)
@@ -207,16 +226,40 @@ mod tests {
         let h = Handle([1; 32]);
         let key = [2; 32];
         let mut leases = Leases::new(1);
-        assert!(leases.provision(h, key, 1, now, Duration::from_secs(10)));
-        assert!(!leases.provision(Handle([3; 32]), key, 1, now, Duration::from_secs(10)));
+        assert!(leases.provision(h, key, [5; 32], 1, now, Duration::from_secs(10)));
+        assert!(!leases.provision(
+            Handle([3; 32]),
+            key,
+            [5; 32],
+            1,
+            now,
+            Duration::from_secs(10)
+        ));
         let mac = renewal_mac(&key, h, 1, 1, 30).unwrap();
         assert!(!leases.renew(h, 1, 1, 31, &mac, now));
         assert!(leases.renew(h, 1, 1, 30, &mac, now));
         assert!(!leases.renew(h, 1, 1, 30, &mac, now));
         assert!(!leases.renew(h, 1, 2, 30, &mac, now));
+        let frame = leases
+            .frame_for(h, WakeKind::CallWake, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_wake(&[5; 32], &frame), Some(WakeKind::CallWake));
+        assert_eq!(open_wake(&key, &frame), None);
+        assert!(leases
+            .frame_for(h, WakeKind::Wake, now + Duration::from_secs(30))
+            .unwrap()
+            .is_none());
         assert!(leases.contains(h, now + Duration::from_secs(29)));
         assert!(!leases.contains(h, now + Duration::from_secs(30)));
         leases.reap(now + Duration::from_secs(30));
-        assert!(leases.provision(Handle([3; 32]), key, 1, now, Duration::from_secs(10)));
+        assert!(leases.provision(
+            Handle([3; 32]),
+            key,
+            [5; 32],
+            1,
+            now,
+            Duration::from_secs(10)
+        ));
     }
 }
