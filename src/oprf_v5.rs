@@ -1,0 +1,207 @@
+//! Experimental OPRF evaluator and durable attempt accounting; not an HTTP API.
+use openssl::{memcmp, sha::sha256};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use voprf::{BlindedElement, OprfServer, Ristretto255};
+
+pub struct Evaluator {
+    server: OprfServer<Ristretto255>,
+}
+impl Evaluator {
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, &'static str> {
+        Ok(Self {
+            server: OprfServer::new_from_seed(seed, b"CollieSocket-v5-OPRF")
+                .map_err(|_| "invalid_key")?,
+        })
+    }
+    /// A valid request consumes its budget before evaluating; invalid group
+    /// elements also consume an attempt. Provisioning must be privileged.
+    pub fn evaluate(
+        &self,
+        db: &mut Connection,
+        handle: &[u8; 32],
+        token: &[u8; 32],
+        blinded: &[u8; 32],
+        now: i64,
+    ) -> Result<Option<[u8; 32]>, &'static str> {
+        db.pragma_update(None, "synchronous", "FULL")
+            .map_err(|_| "state_unavailable")?;
+        if now < 0 {
+            return Err("invalid_time");
+        }
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "state_unavailable")?;
+        let row: Option<(Vec<u8>, i64, i64)> = tx
+            .query_row(
+                "SELECT token_hash, attempts, next_at FROM v5_oprf_limits WHERE handle=?1",
+                params![handle.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| "state_unavailable")?;
+        let Some((hash, attempts, next_at)) = row else {
+            return Ok(None);
+        };
+        if hash.len() != 32 || attempts < 0 || next_at < 0 {
+            return Err("state_unavailable");
+        }
+        if !memcmp::eq(&hash, &sha256(token)) || now < next_at {
+            return Ok(None);
+        }
+        let attempts = attempts.saturating_add(1).min(21);
+        let delay = 1i64 << (attempts - 1).min(16);
+        tx.execute(
+            "UPDATE v5_oprf_limits SET attempts=?1, next_at=?2 WHERE handle=?3",
+            params![attempts, now.saturating_add(delay), handle.as_slice()],
+        )
+        .map_err(|_| "state_unavailable")?;
+        tx.commit().map_err(|_| "state_unavailable")?;
+        let Ok(element) = BlindedElement::<Ristretto255>::deserialize(blinded) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.server.blind_evaluate(&element).serialize().into(),
+        ))
+    }
+}
+/// Initialize in a protected database; callers own permissions and backups.
+pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS v5_oprf_limits (handle BLOB PRIMARY KEY NOT NULL, token_hash BLOB NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL) WITHOUT ROWID;")
+}
+/// Call only from a protected enrollment path with CSPRNG handle and token.
+pub fn provision(db: &Connection, handle: &[u8; 32], token: &[u8; 32]) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO v5_oprf_limits (handle,token_hash,attempts,next_at) VALUES (?1,?2,0,0)",
+        params![handle.as_slice(), sha256(token).as_slice()],
+    )?;
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn hex(s: &str) -> [u8; 32] {
+        let mut out = [0; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        out
+    }
+    #[test]
+    fn rfc9497_vector() {
+        let server = OprfServer::<Ristretto255>::new_from_seed(&[0xa3; 32], b"test key").unwrap();
+        let element = BlindedElement::<Ristretto255>::deserialize(&hex(
+            "609a0ae68c15a3cf6903766461307e5c8bb2f95e7e6550e1ffa2dc99e412803c",
+        ))
+        .unwrap();
+        assert_eq!(
+            &server.blind_evaluate(&element).serialize()[..],
+            &hex("7ec6578ae5120958eb2db1745758ff379e77cb64fe77b0b2d8cc917ea0869c7e")
+        );
+    }
+    #[test]
+    fn budget_is_per_handle_and_uses_exponential_backoff() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let h = [1; 32];
+        let h2 = [2; 32];
+        let token = [3; 32];
+        provision(&db, &h, &token).unwrap();
+        provision(&db, &h2, &token).unwrap();
+        let evaluator = Evaluator::from_seed(&[4; 32]).unwrap();
+        let element = hex("609a0ae68c15a3cf6903766461307e5c8bb2f95e7e6550e1ffa2dc99e412803c");
+        assert!(evaluator
+            .evaluate(&mut db, &h, &[9; 32], &element, 100)
+            .unwrap()
+            .is_none());
+        assert!(evaluator
+            .evaluate(&mut db, &h, &token, &element, 100)
+            .unwrap()
+            .is_some());
+        assert!(evaluator
+            .evaluate(&mut db, &h, &token, &element, 100)
+            .unwrap()
+            .is_none());
+        assert!(evaluator
+            .evaluate(&mut db, &h2, &token, &element, 100)
+            .unwrap()
+            .is_some());
+        assert!(evaluator
+            .evaluate(&mut db, &h, &token, &element, 101)
+            .unwrap()
+            .is_some());
+        assert!(evaluator
+            .evaluate(&mut db, &h, &token, &element, 102)
+            .unwrap()
+            .is_none());
+        assert!(evaluator
+            .evaluate(&mut db, &h, &token, &element, 103)
+            .unwrap()
+            .is_some());
+        // Identity is not a valid blinded element, but consumes a slot.
+        assert!(evaluator
+            .evaluate(&mut db, &h2, &token, &[0; 32], 101)
+            .unwrap()
+            .is_none());
+        assert!(evaluator
+            .evaluate(&mut db, &h2, &token, &element, 102)
+            .unwrap()
+            .is_none());
+    }
+    #[test]
+    fn competing_requests_charge_once_and_persist_across_reopen() {
+        use std::{
+            sync::{Arc, Barrier},
+            thread,
+            time::Duration,
+        };
+        let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join("agent-scratch/colliesocket/v5-oprf-test")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("limits.sqlite");
+        let db = Connection::open(&path).unwrap();
+        initialize(&db).unwrap();
+        let handle = [17; 32];
+        let token = [18; 32];
+        provision(&db, &handle, &token).unwrap();
+        drop(db);
+        let gate = Arc::new(Barrier::new(4));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let gate = gate.clone();
+            let path = path.clone();
+            threads.push(thread::spawn(move || {
+                let mut db = Connection::open(path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                let evaluator = Evaluator::from_seed(&[4; 32]).unwrap();
+                let point = hex("609a0ae68c15a3cf6903766461307e5c8bb2f95e7e6550e1ffa2dc99e412803c");
+                gate.wait();
+                evaluator
+                    .evaluate(&mut db, &handle, &token, &point, 100)
+                    .unwrap()
+                    .is_some()
+            }));
+        }
+        assert_eq!(
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|v| *v)
+                .count(),
+            1
+        );
+        let mut db = Connection::open(&path).unwrap();
+        let evaluator = Evaluator::from_seed(&[4; 32]).unwrap();
+        let point = hex("609a0ae68c15a3cf6903766461307e5c8bb2f95e7e6550e1ffa2dc99e412803c");
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &token, &point, 100)
+            .unwrap()
+            .is_none());
+        assert!(evaluator
+            .evaluate(&mut db, &handle, &token, &point, 101)
+            .unwrap()
+            .is_some());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

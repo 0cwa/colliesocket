@@ -26,6 +26,7 @@ codegen-units = 1 # Limit code generation units
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+voprf = { version = "0.5", features = ["ristretto255-ciphersuite"] }
 async-trait = "0.1.89"
 env_logger = "0.11.8"
 futures-channel = "0.3"

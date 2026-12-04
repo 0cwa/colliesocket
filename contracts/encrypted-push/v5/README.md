@@ -55,3 +55,30 @@ what constant-shape means for valid, invalid and throttled requests before
 exposing an endpoint. Short PIN security depends on the entire client and
 server design, including the absence of an offline verifier; this draft makes
 no such guarantee.
+
+## Experimental primitives
+
+The library currently includes unexposed experimental primitives. They do not
+implement a deployment-ready v5 service and do not alter discovery. The wake
+primitive uses AES-256-GCM: bytes 0–11 are a random nonce, bytes 12–111 are
+100 bytes of ciphertext, and bytes 112–127 are the tag. AAD is ASCII
+`CollieSocket-v5-wake`. Plaintext byte 0 is 1 for wake or 2 for call wake;
+the other 99 bytes are random. Receivers must reject invalid tags and unknown
+kinds, enforce replay protection, and limit key lifetime to keep random nonce
+collision probability acceptable. This layout is provisional.
+
+The in-process lease helper accepts an already authenticated provisioning
+operation and authenticates renewal using HMAC-SHA256. Its MAC input is ASCII
+`CollieSocket-v5-renew` followed by a 32-byte handle, an 8-byte epoch, an
+8-byte sequence and a 4-byte TTL in seconds, all integers big-endian. TTL is
+1–3600 seconds. A sequence must increase, and expired leases cannot renew.
+This helper is not connected to enrollment or Signal and does not provide
+persistent epoch revocation.
+
+The experimental OPRF helper evaluates RFC 9497 base mode after a SQLite
+immediate transaction charges an authenticated handle. An authorized attempt,
+including an invalid point, increases its delay from 1 second by powers of
+two to a maximum of 65536 seconds. It is not an endpoint: provisioning,
+clock rollback and database rollback resistance, key management, persistent
+storage configuration, response behavior, and administrative recovery remain
+unimplemented. Do not rely on it for PIN protection.
