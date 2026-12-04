@@ -1995,6 +1995,7 @@ dependencies = [
  "proptest",
  "prost",
  "qrcodegen",
+ "rand_core 0.6.4",
  "regex",
  "reqwest",
  "rocket",

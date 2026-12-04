@@ -117,6 +117,14 @@ pub fn provision(db: &Connection, handle: &[u8; 32], token: &[u8; 32]) -> rusqli
     )?;
     Ok(())
 }
+/// Operator-only recovery. Revoked or malformed records never become active.
+/// SQLite serializes this update with evaluations and revocations.
+pub fn reset_budget(db: &Connection, handle: &[u8; 32]) -> rusqlite::Result<bool> {
+    Ok(db.execute(
+        "UPDATE v5_oprf_limits SET attempts=0, next_at=0 WHERE handle=?1 AND attempts BETWEEN 0 AND 21 AND next_at>=0 AND length(token_hash)=32",
+        params![handle.as_slice()],
+    )? == 1)
+}
 /// Permanently retire a handle; its identifier cannot be provisioned again.
 pub fn revoke(db: &Connection, handle: &[u8; 32]) -> rusqlite::Result<bool> {
     Ok(db.execute("UPDATE v5_oprf_limits SET attempts=-1, token_hash=zeroblob(32) WHERE handle=?1 AND attempts>=0", params![handle.as_slice()])? == 1)
@@ -138,6 +146,40 @@ mod tests {
         assert_ne!(a, b);
         assert!(voprf::EvaluationElement::<Ristretto255>::deserialize(&a).is_ok());
         assert!(voprf::EvaluationElement::<Ristretto255>::deserialize(&b).is_ok());
+    }
+    #[test]
+    fn client_blinds_pin_and_finalizes_the_evaluation() {
+        let pin = b"183729";
+        let seed = [4; 32];
+        let handle = [1; 32];
+        let token = [2; 32];
+        let mut db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        provision(&db, &handle, &token).unwrap();
+        let evaluator = Evaluator::from_seed(&seed).unwrap();
+        let reference = OprfServer::<Ristretto255>::new_from_seed(&seed, b"CollieSocket-v5-OPRF")
+            .unwrap()
+            .evaluate(pin)
+            .unwrap();
+        let mut previous = None;
+        for now in [100, 101] {
+            let blinded =
+                voprf::OprfClient::<Ristretto255>::blind(pin, &mut rand_core::OsRng).unwrap();
+            let request = blinded.message.serialize();
+            // The server input is the blinded group encoding, never the PIN.
+            assert!(!request.windows(pin.len()).any(|part| part == pin));
+            let input: [u8; 32] = request.into();
+            if let Some(first) = previous {
+                assert_ne!(first, input);
+            }
+            previous = Some(input);
+            let response = evaluator
+                .evaluate(&mut db, &handle, &token, &input, now)
+                .unwrap()
+                .unwrap();
+            let element = voprf::EvaluationElement::<Ristretto255>::deserialize(&response).unwrap();
+            assert_eq!(blinded.state.finalize(pin, &element).unwrap(), reference);
+        }
     }
     #[test]
     fn rfc9497_vector() {
@@ -202,7 +244,14 @@ mod tests {
             .evaluate(&mut db, &h2, &token, &element, 102)
             .unwrap()
             .is_none());
+        assert!(reset_budget(&db, &h).unwrap());
+        assert!(evaluator
+            .evaluate(&mut db, &h, &token, &element, 103)
+            .unwrap()
+            .is_some());
+        assert!(!reset_budget(&db, &[99; 32]).unwrap());
         assert!(revoke(&db, &h2).unwrap());
+        assert!(!reset_budget(&db, &h2).unwrap());
         assert!(!revoke(&db, &h2).unwrap());
         assert!(provision(&db, &h2, &token).is_err());
         assert!(evaluator
@@ -264,6 +313,36 @@ mod tests {
             .evaluate(&mut db, &handle, &token, &point, 101)
             .unwrap()
             .is_some());
+        drop(db);
+        let gate = Arc::new(Barrier::new(2));
+        let reset_path = path.clone();
+        let reset_gate = gate.clone();
+        let reset = thread::spawn(move || {
+            let db = Connection::open(reset_path).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            reset_gate.wait();
+            reset_budget(&db, &handle).unwrap()
+        });
+        let revoke_path = path.clone();
+        let revoke_gate = gate.clone();
+        let revocation = thread::spawn(move || {
+            let db = Connection::open(revoke_path).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            revoke_gate.wait();
+            revoke(&db, &handle).unwrap()
+        });
+        let _ = reset.join().unwrap();
+        assert!(revocation.join().unwrap());
+        let db = Connection::open(&path).unwrap();
+        let attempts: i64 = db
+            .query_row(
+                "SELECT attempts FROM v5_oprf_limits WHERE handle=?1",
+                params![handle.as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, -1);
+        assert!(!reset_budget(&db, &handle).unwrap());
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

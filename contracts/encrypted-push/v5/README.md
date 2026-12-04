@@ -148,10 +148,18 @@ before evaluation, including an invalid point. The delay begins at 1 second,
 doubles for each permitted evaluation, and caps at 65536 seconds. Requests
 made before the deadline do not increase the delay. Every permitted evaluation,
 including a legitimate unlock, advances the delay; the server cannot verify
-which PIN was correct and provides no success reset. Revocation is permanent
-for a handle in the current database, and provisioning another handle is an
-operator action. Database snapshot rollback protection, secure reset and account
-recovery are not implemented; restoring a database can restore an earlier
-budget or a revoked handle. A malicious or faulty client can send unblinded
+which PIN was correct and provides no client-triggered success reset. After
+independently verifying an authorized recovery request, the operator may run
+`mollysocket oprf-reset --file FILE` using the protected 32-byte handle file.
+This resets an active handle's budget without changing its token or OPRF key;
+it cannot reactivate a revoked handle. The command logs a fixed reset result,
+without the handle. Anyone with service-account access or database write access
+can bypass the limit, so an operator must not reset a budget merely because an
+unauthenticated client requests it. Stop client evaluations during recovery:
+an evaluation committed just before the operator reset is cleared by that
+reset. Revocation is permanent for a handle in the current database, and provisioning another handle is an operator action.
+Database snapshot rollback protection and automated account recovery are not
+implemented; restoring a database can restore an earlier budget or a revoked
+handle. A malicious or faulty client can send unblinded
 input. Do not rely on this experimental endpoint for short-PIN protection
 without resolving those limits and reviewing the client.

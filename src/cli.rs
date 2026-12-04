@@ -38,6 +38,11 @@ enum Command {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Reset an active OPRF budget after independent operator verification.
+    OprfReset {
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Permanently revoke an OPRF handle from a protected file.
     OprfRevoke {
         #[arg(long)]
@@ -206,6 +211,28 @@ pub async fn cli() {
 
     match &cli.command {
         Command::Server {} => server::server().await,
+        Command::OprfReset { file } => {
+            let result = (|| {
+                let bytes = crate::enrollment::read_protected_file(file, 32).map_err(|e| e.0)?;
+                let handle: &[u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid_oprf_handle")?;
+                crate::push_store::PushStore::open(config::get_db()).map_err(|e| e.code())?;
+                let db = crate::push_store::open_state_connection(std::path::Path::new(
+                    config::get_db(),
+                ))
+                .map_err(|e| e.code())?;
+                db.busy_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|_| "state_unavailable")?;
+                crate::oprf_v5::initialize(&db).map_err(|_| "state_unavailable")?;
+                let reset =
+                    crate::oprf_v5::reset_budget(&db, handle).map_err(|_| "state_unavailable")?;
+                log::info!("oprf_operator_budget_reset reset={reset}");
+                Ok(serde_json::json!({"reset":reset}))
+            })();
+            print_result(result);
+        }
         Command::OprfRevoke { file } => {
             let result = (|| {
                 let bytes = crate::enrollment::read_protected_file(file, 32).map_err(|e| e.0)?;

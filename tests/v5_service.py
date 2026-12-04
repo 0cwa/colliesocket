@@ -51,6 +51,9 @@ def main():
         seed = directory / "oprf-seed"
         seed.write_bytes(b"s" * 32)
         os.chmod(seed, 0o600)
+        handle_file = directory / "oprf-handle"
+        handle_file.write_bytes(b"a" * 32)
+        os.chmod(handle_file, 0o600)
         provision = directory / "oprf-provision"
         provision.write_bytes(b"a" * 32 + b"b" * 32)
         os.chmod(provision, 0o600)
@@ -143,6 +146,14 @@ allowed_endpoints = ["https://8.8.8.8"]
         assert (first_status, next_status, invalid_status) == (200, 200, 200)
         assert len(first_output) == len(next_output) == len(invalid_output) == 32
         assert first_output != next_output
+        reset = subprocess.run([str(BIN), "--config", str(config), "oprf-reset", "--file", str(handle_file)], env=env, check=True, stdout=subprocess.PIPE)
+        assert json.loads(reset.stdout) == {"reset": True}
+        reset_status, reset_output = request(url + "/v5/oprf/evaluate", oprf_request)
+        assert reset_status == 200 and reset_output == first_output
+        revoked = subprocess.run([str(BIN), "--config", str(config), "oprf-revoke", "--file", str(handle_file)], env=env, check=True, stdout=subprocess.PIPE)
+        assert json.loads(revoked.stdout) == {"revoked": True}
+        reset_revoked = subprocess.run([str(BIN), "--config", str(config), "oprf-reset", "--file", str(handle_file)], env=env, check=True, stdout=subprocess.PIPE)
+        assert json.loads(reset_revoked.stdout) == {"reset": False}
         data = (directory / "state/db").read_bytes()
         assert fixture["account_id"].encode() not in data
         assert b"synthetic-password" not in data
@@ -176,7 +187,7 @@ allowed_endpoints = ["https://8.8.8.8"]
         failed = subprocess.run([str(BIN), "--config", str(config), "server"], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         assert failed.returncode != 0
-        print("PASS: v5 leases, restart and durable epoch floor, no persisted accounts and OPRF response shape")
+        print("PASS: v5 leases, restart and durable epoch floor, no persisted accounts and OPRF recovery")
     finally:
         if process is not None:
             process.terminate()
