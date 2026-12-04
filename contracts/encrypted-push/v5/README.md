@@ -163,3 +163,18 @@ implemented; restoring a database can restore an earlier budget or a revoked
 handle. A malicious or faulty client can send unblinded
 input. Do not rely on this experimental endpoint for short-PIN protection
 without resolving those limits and reviewing the client.
+
+## Conformance fixtures
+
+`lease.schema.json` describes the lease JSON shape; canonical base64url, P-256
+point validation, exact integer tokens, endpoint syntax, authenticated
+transcript and deployment destination policy require additional checks. The
+synthetic `fixtures/lease-vector.json` pins the exact UTF-8 bytes and HMAC for
+one bootstrap request. `fixtures/wake-vector.json` pins an AES-256-GCM frame
+with a test-only fixed nonce and padding. Fixed nonces are solely for this
+fixture and must not be used by production senders.
+
+Run `python3 contracts/encrypted-push/v5/tools/conformance.py` with the same
+Python dependencies as the existing contract checkers. This verifies the
+fixture, schema and negative cases independently; it does not prove DNS policy,
+client integration or call classification.

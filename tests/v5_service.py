@@ -136,6 +136,24 @@ allowed_endpoints = ["https://8.8.8.8"]
         other_mac = hmac.new(key, b"CollieSocket-v5-lease" + boot + other_bytes, hashlib.sha256).digest()
         assert request(url + "/v5/lease", other_mac + other_bytes)[0] == 204
         assert request(url + "/v5/lease", other_mac + other_bytes)[0] == 400
+        # Invalid authenticated requests must not reserve a handle or alter a
+        # live route; a corrected request for the same handle can succeed.
+        candidate = dict(obj, handle=b64(b"p" * 32), lease_key=b64(b"r" * 32), wake_key=b64(b"q" * 32), sequence=1)
+        def signed(body):
+            tag = hmac.new(key, b"CollieSocket-v5-lease" + boot + body, hashlib.sha256).digest()
+            return tag + body
+        invalids = [dict(candidate, ttl=0), dict(candidate, ttl=1.0),
+                    dict(candidate, epoch=-1), dict(candidate, device_id=0),
+                    dict(candidate, password="invalid space"), dict(candidate, extra=True),
+                    dict(candidate, wake_key=candidate["wake_key"] + "=")]
+        for invalid in invalids:
+            raw = json.dumps(invalid, separators=(",", ":")).encode()
+            assert request(url + "/v5/lease", signed(raw))[0] == 400
+        raw = json.dumps(candidate, separators=(",", ":")).encode()
+        duplicate = raw[:-1] + b',"ttl":1}'
+        assert request(url + "/v5/lease", signed(duplicate))[0] == 400
+        assert request(url + "/v5/lease", signed(raw) + b" " * 8192)[0] == 400
+        assert request(url + "/v5/lease", signed(raw))[0] == 204
         point = bytes.fromhex("609a0ae68c15a3cf6903766461307e5c8bb2f95e7e6550e1ffa2dc99e412803c")
         oprf_request = b"a" * 32 + b"b" * 32 + point
         first_status, first_output = request(url + "/v5/oprf/evaluate", oprf_request)

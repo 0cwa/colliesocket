@@ -244,6 +244,27 @@ mod tests {
         assert_eq!(restored.accept(&frame), None);
     }
     #[test]
+    fn decrypts_the_independent_call_wake_vector() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let vector: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../contracts/encrypted-push/v5/fixtures/wake-vector.json"
+        ))
+        .unwrap();
+        let key: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(vector["wake_key"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut frame: [u8; FRAME_LEN] = URL_SAFE_NO_PAD
+            .decode(vector["frame"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(open_wake(&key, &frame), Some(WakeKind::CallWake));
+        frame[FRAME_LEN - 1] ^= 1;
+        assert_eq!(open_wake(&key, &frame), None);
+    }
+    #[test]
     fn frame_round_trip_and_tamper() {
         let key = [7; 32];
         for kind in [WakeKind::Wake, WakeKind::CallWake] {

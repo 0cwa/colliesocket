@@ -358,6 +358,24 @@ impl Registry {
 mod tests {
     use super::*;
     #[test]
+    fn authenticates_the_independent_lease_vector() {
+        let vector: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../contracts/encrypted-push/v5/fixtures/lease-vector.json"
+        ))
+        .unwrap();
+        let key = decode32(vector["bootstrap_key"].as_str().unwrap()).unwrap();
+        let boot = decode32(vector["boot"].as_str().unwrap()).unwrap();
+        let expected = decode32(vector["tag"].as_str().unwrap()).unwrap();
+        let payload = vector["payload_utf8"].as_str().unwrap().as_bytes();
+        let import: Import = serde_json::from_slice(payload).unwrap();
+        assert_eq!(import.epoch, 3);
+        assert_eq!(sign(&key, &boot, payload).unwrap(), expected);
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 1;
+        assert_ne!(sign(&key, &boot, &tampered).unwrap(), expected);
+    }
+
+    #[test]
     fn global_floor_advances_atomically_and_rejects_downgrades() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         assert_eq!(enforce_epoch_floor(&mut db, 0), Err("invalid_v5_epoch"));
