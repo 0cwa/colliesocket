@@ -76,6 +76,7 @@ jobs:
           set -euo pipefail
           cargo +1.90.0 build --locked
           python3 tests/check_signal_overrides_absent.py --binary target/debug/mollysocket
+          python3 tests/v5_service.py
           python3 tests/server_cli.py --binary target/debug/mollysocket --output "$RUNNER_TEMP/colliesocket-server-cli.json"
       - name: Preserve redacted synthetic result
         if: always()

@@ -55,6 +55,8 @@ def main():
         provision.write_bytes(b"a" * 32 + b"b" * 32)
         os.chmod(provision, 0o600)
         web_port, ready_port = port(), port()
+        while ready_port == web_port:
+            ready_port = port()
         config = directory / "config.toml"
         config.write_text(f'''host = "127.0.0.1"
 port = {web_port}

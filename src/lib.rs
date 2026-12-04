@@ -20,11 +20,11 @@ mod utils;
 mod vapid;
 mod ws;
 
-/// Experimental v5 primitives, not yet connected to the service.
+/// Experimental v5 wake frame primitives.
 pub mod v5;
 mod v5_service;
 
-/// Experimental, unexposed OPRF evaluator.
+/// Experimental OPRF evaluation and attempt accounting.
 pub mod oprf_v5;
 
 #[cfg(any(test, feature = "fuzzing"))]
