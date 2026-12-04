@@ -361,7 +361,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     fs::write(
         &config_path,
         format!(
-            "db = {:?}\nallowed_endpoints = [{origin:?}]\nallowed_uuids = [{ACCOUNT:?}]\n",
+            "db = {:?}\nallowed_endpoints = [{origin:?}]\nallowed_uuids = [{ACCOUNT:?}, \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"]\n",
             directory.0.join("state.sqlite").to_str().unwrap()
         ),
     )
@@ -859,4 +859,101 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     .expect("v5 lease replacement test timed out");
     assert!(!result.unwrap());
     assert_eq!(snapshot(), before);
+
+    // Two accounts share exactly one push subscription. The distributor sees
+    // equal-size requests to the same path; after Web Push decryption each
+    // frame authenticates under precisely one account's wake key.
+    let mut other: Value = serde_json::from_slice(&import).unwrap();
+    other["handle"] = json!(URL_SAFE_NO_PAD.encode([12; 32]));
+    other["account_id"] = json!("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    other["wake_key"] = json!(URL_SAFE_NO_PAD.encode([13; 32]));
+    other["lease_key"] = json!(URL_SAFE_NO_PAD.encode([14; 32]));
+    let other = serde_json::to_vec(&other).unwrap();
+    let mut signed = b"CollieSocket-v5-lease".to_vec();
+    signed.extend_from_slice(&boot);
+    signed.extend_from_slice(&other);
+    let mut request = hmac(&[9; 32], &signed);
+    request.extend_from_slice(&other);
+    registry.import(&request).await.unwrap();
+    let routes = registry.snapshot();
+    let a = routes
+        .iter()
+        .find(|r| r.handle == crate::v5::Handle([6; 32]))
+        .unwrap();
+    let b = routes
+        .iter()
+        .find(|r| r.handle == crate::v5::Handle([12; 32]))
+        .unwrap();
+    assert_eq!(a.endpoint, b.endpoint);
+    let receive_both = async {
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = timeout(Duration::from_secs(5), provider.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index + 4;
+                }
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            };
+            while bytes.len() < header_end + 231 {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            assert!(String::from_utf8_lossy(&bytes[..header_end]).starts_with("POST /v5 "));
+            let frame: [u8; 128] =
+                decrypt_webpush(&bytes[header_end..header_end + 231], &v5_receiver, &v5_auth)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            frames.push(frame);
+            stream
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        }
+        frames
+    };
+    let (a_result, b_result, frames) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            registry.send(a.handle, a.generation),
+            registry.send(b.handle, b.generation),
+            receive_both
+        )
+    })
+    .await
+    .expect("multi-account delivery timed out");
+    assert!(a_result.unwrap() && b_result.unwrap());
+    let mut a_wakes = 0;
+    let mut b_wakes = 0;
+    for frame in &frames {
+        match (
+            crate::v5::open_wake(&[10; 32], frame),
+            crate::v5::open_wake(&[13; 32], frame),
+        ) {
+            (Some(crate::v5::WakeKind::Wake), None) => a_wakes += 1,
+            (None, Some(crate::v5::WakeKind::Wake)) => b_wakes += 1,
+            _ => panic!("a wake did not authenticate under exactly one account key"),
+        }
+    }
+    assert_eq!((a_wakes, b_wakes), (1, 1));
+    assert_eq!(snapshot(), before);
+    let persisted_b: i64 = database()
+        .query_row(
+            "SELECT count(*) FROM connections WHERE uuid=?1",
+            ["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted_b, 0);
 }
