@@ -234,19 +234,55 @@ impl Registry {
             .encrypt(&frame)
             .map_err(|_| "encryption_failed")?;
         let url = url::Url::parse(&route.endpoint).map_err(|_| "invalid_endpoint")?;
-        let ttl = route
-            .expires
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .min(300) as u32;
-        if ttl == 0 {
-            return Ok(false);
+        // The Signal envelope has already been acknowledged. Keep a bounded
+        // in-memory retry budget for transient provider failures; never retain
+        // a wake beyond its lease or retry after a generation replacement.
+        for attempt in 0..3 {
+            let ttl = route
+                .expires
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .min(300) as u32;
+            if ttl == 0 || !self.current(handle, generation) {
+                return Ok(false);
+            }
+            let response = crate::utils::post_allowed::post_v5_encrypted_if(
+                url.clone(),
+                body.clone(),
+                ttl,
+                || Ok(self.current(handle, generation)),
+            )
+            .await;
+            let retry_after = match response {
+                Ok(None) => return Ok(false),
+                Ok(Some(response)) if response.status().is_success() => return Ok(true),
+                Ok(Some(response)) => {
+                    let retry = response
+                        .headers()
+                        .get("Retry-After")
+                        .and_then(|value| value.to_str().ok());
+                    match crate::push::response_outcome(response.status().as_u16(), retry) {
+                        crate::push_store::DeliveryOutcome::Retry { retry_after } => {
+                            retry_after.unwrap_or(0)
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+                Err(_) => 0,
+            };
+            if attempt == 2 {
+                return Ok(false);
+            }
+            let delay = u64::from(retry_after).max(1 << attempt);
+            // Avoid holding the Signal callback for an unbounded Retry-After.
+            if delay > 5
+                || route.expires.saturating_duration_since(Instant::now())
+                    <= Duration::from_secs(delay)
+            {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        let result = crate::utils::post_allowed::post_v5_encrypted_if(url, body, ttl, || {
-            Ok(self.current(handle, generation))
-        })
-        .await
-        .map_err(|_| "transport_failed")?;
-        Ok(result.is_some())
+        Ok(false)
     }
 }

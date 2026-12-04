@@ -740,7 +740,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     let before = snapshot();
     registry.import(&request).await.unwrap();
     let route = registry.snapshot().pop().unwrap();
-    crate::v5_service::install_global(registry).unwrap();
+    crate::v5_service::install_global(registry.clone()).unwrap();
     let mut socket = LocalSignal {
         inner: SignalWebSocket::new_v5(&route).unwrap(),
         url: format!("ws://{}/", signal.local_addr().unwrap()),
@@ -750,6 +750,75 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
         let mut peer = accept_async(stream).await.unwrap();
         send(&mut peer, 90, b"opaque message".to_vec(), true).await;
         ack(&mut peer, 90).await;
+        let mut first_body: Option<Vec<u8>> = None;
+        for attempt in 0..2 {
+            let (mut stream, _) = timeout(Duration::from_secs(5), provider.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index + 4;
+                }
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            };
+            while bytes.len() < header_end + 231 {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            assert!(String::from_utf8_lossy(&bytes[..header_end]).starts_with("POST /v5 "));
+            let frame: [u8; 128] =
+                decrypt_webpush(&bytes[header_end..header_end + 231], &v5_receiver, &v5_auth)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            assert_eq!(
+                crate::v5::open_wake(&wake_key, &frame),
+                Some(crate::v5::WakeKind::Wake)
+            );
+            let body = bytes[header_end..header_end + 231].to_vec();
+            if let Some(first) = &first_body {
+                assert_eq!(first, &body);
+            } else {
+                first_body = Some(body);
+            }
+            let response = if attempt == 0 {
+                b"HTTP/1.1 503 Retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+            } else {
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .as_slice()
+            };
+            stream.write_all(response).await.unwrap();
+        }
+        let _ = peer.close(None).await;
+    };
+    let _ = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            socket.connect(native_tls::TlsConnector::new().unwrap()),
+            v5_server
+        )
+    })
+    .await
+    .expect("v5 signal wake timed out");
+    assert_eq!(snapshot(), before);
+
+    // Replacing a lease after a failed attempt fences the old generation's
+    // scheduled retry before a second HTTP request can be sent.
+    let mut next: Value = serde_json::from_slice(&import).unwrap();
+    next["sequence"] = json!(2);
+    let next = serde_json::to_vec(&next).unwrap();
+    let mut signed = b"CollieSocket-v5-lease".to_vec();
+    signed.extend_from_slice(&boot);
+    signed.extend_from_slice(&next);
+    let mut next_request = hmac(&[4; 32], &signed);
+    next_request.extend_from_slice(&next);
+    let replace_during_retry = async {
         let (mut stream, _) = timeout(Duration::from_secs(5), provider.accept())
             .await
             .unwrap()
@@ -770,29 +839,23 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
             assert!(n > 0);
             bytes.extend_from_slice(&chunk[..n]);
         }
-        assert!(String::from_utf8_lossy(&bytes[..header_end]).starts_with("POST /v5 "));
-        let frame: [u8; 128] =
-            decrypt_webpush(&bytes[header_end..header_end + 231], &v5_receiver, &v5_auth)
-                .unwrap()
-                .try_into()
-                .unwrap();
-        assert_eq!(
-            crate::v5::open_wake(&wake_key, &frame),
-            Some(crate::v5::WakeKind::Wake)
-        );
         stream
-            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 503 Retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
-        let _ = peer.close(None).await;
+        registry.import(&next_request).await.unwrap();
+        assert!(timeout(Duration::from_secs(2), provider.accept())
+            .await
+            .is_err());
     };
-    let _ = timeout(Duration::from_secs(10), async {
+    let (result, ()) = timeout(Duration::from_secs(10), async {
         tokio::join!(
-            socket.connect(native_tls::TlsConnector::new().unwrap()),
-            v5_server
+            registry.send(route.handle, route.generation),
+            replace_during_retry
         )
     })
     .await
-    .expect("v5 signal wake timed out");
+    .expect("v5 lease replacement test timed out");
+    assert!(!result.unwrap());
     assert_eq!(snapshot(), before);
 }
