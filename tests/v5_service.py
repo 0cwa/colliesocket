@@ -141,6 +141,12 @@ allowed_endpoints = ["https://8.8.8.8"]
         duplicated = json.dumps(other, separators=(",", ":")).encode()
         duplicated_mac = hmac.new(key, b"CollieSocket-v5-lease" + boot + duplicated, hashlib.sha256).digest()
         assert request(url + "/v5/lease", duplicated_mac + duplicated)[0] == 400
+        # The previous generation's key must also remain unavailable while
+        # old frames can still exist, even after its owner rotates again.
+        other["wake_key"] = b64(b"w" * 32)
+        historical = json.dumps(other, separators=(",", ":")).encode()
+        historical_mac = hmac.new(key, b"CollieSocket-v5-lease" + boot + historical, hashlib.sha256).digest()
+        assert request(url + "/v5/lease", historical_mac + historical)[0] == 400
         other["wake_key"] = b64(b"n" * 32)
         other_bytes = json.dumps(other, separators=(",", ":")).encode()
         other_mac = hmac.new(key, b"CollieSocket-v5-lease" + boot + other_bytes, hashlib.sha256).digest()

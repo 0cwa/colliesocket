@@ -5,7 +5,7 @@ use colliesocket_push::SubscriptionKeys;
 use openssl::{hash::MessageDigest, memcmp, pkey::PKey, sign::Signer};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -48,14 +48,69 @@ pub struct Route {
 }
 struct Record {
     auth_key: [u8; 32],
-    // Retain only the most recent digest per handle, even after expiry.
-    last_wake_key_digest: [u8; 32],
     epoch: u64,
     sequence: u64,
     route: Option<Route>,
 }
+const MAX_KEY_HISTORY: usize = 1_048_576;
+const MAX_KEY_HISTORY_PER_HANDLE: usize = 4096;
+struct KeyHistory {
+    wakes: HashSet<[u8; 32]>,
+    leases: HashMap<[u8; 32], Handle>,
+    counts: HashMap<Handle, usize>,
+    limit: usize,
+    per_handle_limit: usize,
+}
+impl KeyHistory {
+    fn new(limit: usize, per_handle_limit: usize) -> Self {
+        Self {
+            wakes: HashSet::new(),
+            leases: HashMap::new(),
+            counts: HashMap::new(),
+            limit,
+            per_handle_limit,
+        }
+    }
+    fn register(
+        &mut self,
+        handle: Handle,
+        wake: [u8; 32],
+        lease: [u8; 32],
+    ) -> Result<(), &'static str> {
+        if wake == lease
+            || self.wakes.contains(&wake)
+            || self.wakes.contains(&lease)
+            || self.leases.contains_key(&wake)
+            || self
+                .leases
+                .get(&lease)
+                .is_some_and(|owner| *owner != handle)
+        {
+            return Err("invalid_lease");
+        }
+        let additional = 1 + usize::from(!self.leases.contains_key(&lease));
+        let handle_count = self.counts.get(&handle).copied().unwrap_or(0);
+        if handle_count.saturating_add(additional) > self.per_handle_limit {
+            return Err("state_unavailable");
+        }
+        if self
+            .wakes
+            .len()
+            .saturating_add(self.leases.len())
+            .saturating_add(additional)
+            > self.limit
+        {
+            return Err("state_unavailable");
+        }
+        self.wakes.insert(wake);
+        self.leases.insert(lease, handle);
+        self.counts.insert(handle, handle_count + additional);
+        Ok(())
+    }
+}
 struct Records {
     entries: HashMap<Handle, Record>,
+    keys: KeyHistory,
     generation: u64,
 }
 pub struct Registry {
@@ -156,6 +211,7 @@ impl Registry {
             _exclusive_lock: exclusive_lock,
             records: Mutex::new(Records {
                 entries: HashMap::new(),
+                keys: KeyHistory::new(MAX_KEY_HISTORY, MAX_KEY_HISTORY_PER_HANDLE),
                 generation: 0,
             }),
         })
@@ -227,15 +283,6 @@ impl Registry {
         {
             return Err("invalid_lease");
         }
-        for (existing_handle, record) in &records.entries {
-            if memcmp::eq(&wake_digest, &record.last_wake_key_digest)
-                || memcmp::eq(&lease_digest, &record.last_wake_key_digest)
-                || memcmp::eq(&wake_key, &record.auth_key)
-                || (*existing_handle != handle && memcmp::eq(&lease_key, &record.auth_key))
-            {
-                return Err("invalid_lease");
-            }
-        }
         if let Some(record) = records.entries.get(&handle) {
             if import.epoch < record.epoch
                 || (import.epoch == record.epoch && import.sequence <= record.sequence)
@@ -245,10 +292,12 @@ impl Registry {
         } else if records.entries.len() >= 4096 {
             return Err("state_unavailable");
         }
-        records.generation = records
+        let next_generation = records
             .generation
             .checked_add(1)
             .ok_or("state_unavailable")?;
+        records.keys.register(handle, wake_digest, lease_digest)?;
+        records.generation = next_generation;
         let route = Route {
             handle,
             generation: records.generation,
@@ -264,7 +313,6 @@ impl Registry {
             handle,
             Record {
                 auth_key: lease_key,
-                last_wake_key_digest: wake_digest,
                 epoch: import.epoch,
                 sequence: import.sequence,
                 route: Some(route),
@@ -396,6 +444,34 @@ mod tests {
         let mut tampered = payload.to_vec();
         tampered[0] ^= 1;
         assert_ne!(sign(&key, &boot, &tampered).unwrap(), expected);
+    }
+
+    #[test]
+    fn key_history_rejects_reuse_and_fails_closed_at_capacity() {
+        let a = Handle([1; 32]);
+        let b = Handle([2; 32]);
+        let mut history = KeyHistory::new(4, 4);
+        assert_eq!(history.register(a, [3; 32], [4; 32]), Ok(()));
+        assert_eq!(history.register(b, [3; 32], [5; 32]), Err("invalid_lease"));
+        assert_eq!(history.register(b, [5; 32], [4; 32]), Err("invalid_lease"));
+        assert_eq!(history.register(a, [5; 32], [4; 32]), Ok(()));
+        assert_eq!(
+            history.register(b, [6; 32], [7; 32]),
+            Err("state_unavailable")
+        );
+        assert_eq!(history.register(a, [6; 32], [4; 32]), Ok(()));
+        assert_eq!(
+            history.register(a, [7; 32], [4; 32]),
+            Err("state_unavailable")
+        );
+        // Saturating one handle must not consume another handle's quota.
+        let mut history = KeyHistory::new(8, 2);
+        assert_eq!(history.register(a, [3; 32], [4; 32]), Ok(()));
+        assert_eq!(
+            history.register(a, [5; 32], [4; 32]),
+            Err("state_unavailable")
+        );
+        assert_eq!(history.register(b, [6; 32], [7; 32]), Ok(()));
     }
 
     #[test]

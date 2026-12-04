@@ -46,15 +46,19 @@ existing handle, including one whose lease has expired, use its current
 per-handle lease key; the bootstrap key cannot replace it during that process
 lifetime. A successful update installs the supplied lease key for the next
 update. Authentication is checked again after endpoint validation and under
-the registry lock. The server rejects a wake key equal to a retained lease key,
-bootstrap key, or any handle's most recently registered wake key; lease keys
-must also differ from the bootstrap key, the new wake key, other handles'
-retained lease keys, and those recent wake-key fingerprints. A handle may reuse
-its own lease key. Each accepted update must use a different wake key from that
-handle's previous update. The server retains only the latest SHA-256 wake-key
-fingerprint per handle in RAM, including after expiry; it does not retain a
-complete key history or check randomness. Clients must generate independent
-random keys and never reuse a prior wake key, including after restart.
+the registry lock. Within one server process, the server rejects wake keys
+that match any previously registered wake or lease key, and rejects lease keys
+that match a previous wake key or another handle's previous lease key. Both
+keys must also differ from each other and from the bootstrap key. A handle may
+reuse its own lease key. The server keeps SHA-256 fingerprints of these keys
+and lease-key ownership in RAM, including after expiry; no account key history
+is written to disk. It accepts at most 4096 distinct fingerprints per handle
+and 1048576 across the server in one process lifetime. At either limit new
+leases or updates that require additional history fail closed; existing leases
+continue until expiry. Restart clears this history and all leases. The server
+cannot check randomness or detect reuse from an earlier process, so clients
+must generate independent random keys and never reuse a prior wake key,
+including after restart.
 
 The strict JSON object contains exactly these members:
 
@@ -124,7 +128,10 @@ For UnifiedPush, the frame is encrypted again as a single RFC 8291
 removes that layer and delivers the 128-byte frame. The current Signal worker
 emits kind 1 for urgent envelopes. Kind 2 is defined in the frame helper, but
 the worker does not infer a call from encrypted Signal content; priority call
-classification and end-to-end client support are not implemented.
+classification and end-to-end client support are not implemented. Signal's
+[envelope definition](https://github.com/signalapp/Signal-Android/blob/main/lib/libsignal-service/src/main/protowire/SignalService.proto)
+describes `content` as encrypted and `urgent` as a general timeliness flag,
+not a call indicator. A generic wake only asks the client to fetch messages.
 
 ## Optional blinded unlock evaluation
 
