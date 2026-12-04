@@ -812,6 +812,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     // scheduled retry before a second HTTP request can be sent.
     let mut next: Value = serde_json::from_slice(&import).unwrap();
     next["sequence"] = json!(2);
+    next["wake_key"] = json!(URL_SAFE_NO_PAD.encode([10; 32]));
     let next = serde_json::to_vec(&next).unwrap();
     let mut signed = b"CollieSocket-v5-lease".to_vec();
     signed.extend_from_slice(&boot);

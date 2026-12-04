@@ -46,7 +46,15 @@ existing handle, including one whose lease has expired, use its current
 per-handle lease key; the bootstrap key cannot replace it during that process
 lifetime. A successful update installs the supplied lease key for the next
 update. Authentication is checked again after endpoint validation and under
-the registry lock.
+the registry lock. The server rejects a wake key equal to a retained lease key,
+bootstrap key, or any handle's most recently registered wake key; lease keys
+must also differ from the bootstrap key, the new wake key, other handles'
+retained lease keys, and those recent wake-key fingerprints. A handle may reuse
+its own lease key. Each accepted update must use a different wake key from that
+handle's previous update. The server retains only the latest SHA-256 wake-key
+fingerprint per handle in RAM, including after expiry; it does not retain a
+complete key history or check randomness. Clients must generate independent
+random keys and never reuse a prior wake key, including after restart.
 
 The strict JSON object contains exactly these members:
 

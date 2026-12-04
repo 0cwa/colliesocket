@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local process test for v5 lease authentication; no external Signal connection."""
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -11,6 +12,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -129,9 +131,17 @@ allowed_endpoints = ["https://8.8.8.8"]
         root_mac = hmac.new(key, b"CollieSocket-v5-lease" + boot + updated, hashlib.sha256).digest()
         assert request(url + "/v5/lease", root_mac + updated)[0] == 400
         lease_mac = hmac.new(b"l" * 32, b"CollieSocket-v5-lease" + boot + updated, hashlib.sha256).digest()
+        assert request(url + "/v5/lease", lease_mac + updated)[0] == 400  # reused wake key
+        obj["wake_key"] = b64(b"x" * 32)
+        updated = json.dumps(obj, separators=(",", ":")).encode()
+        lease_mac = hmac.new(b"l" * 32, b"CollieSocket-v5-lease" + boot + updated, hashlib.sha256).digest()
         assert request(url + "/v5/lease", lease_mac + updated)[0] == 204
         assert request(url + "/v5/lease", lease_mac + updated)[0] == 400
-        other = dict(obj, handle=b64(b"j" * 32), account_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", lease_key=b64(b"m" * 32), wake_key=b64(b"n" * 32), sequence=1)
+        other = dict(obj, handle=b64(b"j" * 32), account_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", lease_key=b64(b"m" * 32), wake_key=obj["wake_key"], sequence=1)
+        duplicated = json.dumps(other, separators=(",", ":")).encode()
+        duplicated_mac = hmac.new(key, b"CollieSocket-v5-lease" + boot + duplicated, hashlib.sha256).digest()
+        assert request(url + "/v5/lease", duplicated_mac + duplicated)[0] == 400
+        other["wake_key"] = b64(b"n" * 32)
         other_bytes = json.dumps(other, separators=(",", ":")).encode()
         other_mac = hmac.new(key, b"CollieSocket-v5-lease" + boot + other_bytes, hashlib.sha256).digest()
         assert request(url + "/v5/lease", other_mac + other_bytes)[0] == 204
@@ -145,7 +155,11 @@ allowed_endpoints = ["https://8.8.8.8"]
         invalids = [dict(candidate, ttl=0), dict(candidate, ttl=1.0),
                     dict(candidate, epoch=-1), dict(candidate, device_id=0),
                     dict(candidate, password="invalid space"), dict(candidate, extra=True),
-                    dict(candidate, wake_key=candidate["wake_key"] + "=")]
+                    dict(candidate, wake_key=candidate["wake_key"] + "="),
+                    dict(candidate, wake_key=candidate["lease_key"]),
+                    dict(candidate, lease_key=b64(b"l" * 32)),
+                    dict(candidate, wake_key=b64(b"l" * 32)),
+                    dict(candidate, lease_key=obj["wake_key"])]
         for invalid in invalids:
             raw = json.dumps(invalid, separators=(",", ":")).encode()
             assert request(url + "/v5/lease", signed(raw))[0] == 400
@@ -154,6 +168,19 @@ allowed_endpoints = ["https://8.8.8.8"]
         assert request(url + "/v5/lease", signed(duplicate))[0] == 400
         assert request(url + "/v5/lease", signed(raw) + b" " * 8192)[0] == 400
         assert request(url + "/v5/lease", signed(raw))[0] == 204
+        # Competing imports cannot claim the same wake key under distinct
+        # handles, even if they both pass validation before insertion.
+        gate = threading.Barrier(2)
+        def competing_import(handle, lease_key):
+            value = dict(candidate, handle=b64(handle * 32), lease_key=b64(lease_key * 32),
+                         wake_key=b64(b"k" * 32))
+            body = json.dumps(value, separators=(",", ":")).encode()
+            gate.wait(timeout=5)
+            return request(url + "/v5/lease", signed(body))[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(competing_import, b"s", b"u")
+            b = pool.submit(competing_import, b"t", b"v")
+            assert sorted([a.result(timeout=10), b.result(timeout=10)]) == [204, 400]
         point = bytes.fromhex("609a0ae68c15a3cf6903766461307e5c8bb2f95e7e6550e1ffa2dc99e412803c")
         oprf_request = b"a" * 32 + b"b" * 32 + point
         first_status, first_output = request(url + "/v5/oprf/evaluate", oprf_request)
@@ -195,7 +222,7 @@ allowed_endpoints = ["https://8.8.8.8"]
         below = json.dumps(dict(obj, epoch=1, sequence=3), separators=(",", ":")).encode()
         below_mac = hmac.new(key, b"CollieSocket-v5-lease" + floor_boot + below, hashlib.sha256).digest()
         assert request(url + "/v5/lease", below_mac + below)[0] == 400
-        current = json.dumps(dict(obj, epoch=2, sequence=1), separators=(",", ":")).encode()
+        current = json.dumps(dict(obj, epoch=2, sequence=1, wake_key=b64(b"z" * 32)), separators=(",", ":")).encode()
         current_mac = hmac.new(key, b"CollieSocket-v5-lease" + floor_boot + current, hashlib.sha256).digest()
         assert request(url + "/v5/lease", current_mac + current)[0] == 204
         with sqlite3.connect(directory / "state/db") as db:

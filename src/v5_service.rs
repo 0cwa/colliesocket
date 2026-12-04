@@ -48,6 +48,8 @@ pub struct Route {
 }
 struct Record {
     auth_key: [u8; 32],
+    // Retain only the most recent digest per handle, even after expiry.
+    last_wake_key_digest: [u8; 32],
     epoch: u64,
     sequence: u64,
     route: Option<Route>,
@@ -214,6 +216,26 @@ impl Registry {
         if !memcmp::eq(mac, &sign(auth, &self.boot, bytes)?) {
             return Err("invalid_lease");
         }
+        // A shared wake key makes one frame match multiple accounts; a
+        // shared lease key lets one account authenticate another's updates.
+        // Recheck under the same lock as insertion to close concurrent races.
+        let wake_digest = openssl::sha::sha256(&wake_key);
+        let lease_digest = openssl::sha::sha256(&lease_key);
+        if memcmp::eq(&wake_key, &lease_key)
+            || memcmp::eq(&wake_key, &self.key)
+            || memcmp::eq(&lease_key, &self.key)
+        {
+            return Err("invalid_lease");
+        }
+        for (existing_handle, record) in &records.entries {
+            if memcmp::eq(&wake_digest, &record.last_wake_key_digest)
+                || memcmp::eq(&lease_digest, &record.last_wake_key_digest)
+                || memcmp::eq(&wake_key, &record.auth_key)
+                || (*existing_handle != handle && memcmp::eq(&lease_key, &record.auth_key))
+            {
+                return Err("invalid_lease");
+            }
+        }
         if let Some(record) = records.entries.get(&handle) {
             if import.epoch < record.epoch
                 || (import.epoch == record.epoch && import.sequence <= record.sequence)
@@ -242,6 +264,7 @@ impl Registry {
             handle,
             Record {
                 auth_key: lease_key,
+                last_wake_key_digest: wake_digest,
                 epoch: import.epoch,
                 sequence: import.sequence,
                 route: Some(route),
