@@ -12,7 +12,12 @@ lazy_static! {
     static ref METRICS: Metrics = Metrics::new().expect("state_unavailable");
 }
 pub async fn run() -> Result<(), &'static str> {
-    PushStore::open(config::get_db()).map_err(|e| e.code())?;
+    PushStore::open(config::get_db()).map_err(|error| {
+        if let Some(hint) = error.state_path_hint() {
+            log::error!("{hint}");
+        }
+        error.code()
+    })?;
     #[cfg(unix)]
     let mut terms = unix::signal(SignalKind::terminate()).map_err(|_| "state_unavailable")?;
     #[cfg(unix)]

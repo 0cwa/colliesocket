@@ -57,7 +57,7 @@ pub enum StoreError {
     SubscriptionInactive,
     CapacityExceeded,
     QueueFull,
-    UnsafeStatePath,
+    UnsafeStatePath(StatePathProblem),
     FutureSchema,
     StateUnavailable,
     InvalidSession,
@@ -65,7 +65,38 @@ pub enum StoreError {
     SessionConsumed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatePathProblem {
+    InvalidPath,
+    Directory,
+    Database,
+    Sidecar,
+    UnsupportedPlatform,
+}
+
 impl StoreError {
+    pub(crate) fn state_path_hint(self) -> Option<&'static str> {
+        use StatePathProblem::*;
+        match self {
+            Self::UnsafeStatePath(InvalidPath) => {
+                Some("SQLite state requires a filesystem database path; check db or MOLLY_DB.")
+            }
+            Self::UnsafeStatePath(Directory) => Some(
+                "SQLite state directory rejected; check db or MOLLY_DB. The database parent must be an accessible, service-owned directory with mode 0700, not a symlink.",
+            ),
+            Self::UnsafeStatePath(Database) => Some(
+                "SQLite database file rejected; it must be accessible and be a regular, service-owned file with mode 0600 and one hard link.",
+            ),
+            Self::UnsafeStatePath(Sidecar) => Some(
+                "SQLite sidecar rejected; check -journal, -wal and -shm files. Any existing sidecar must be accessible and be a regular, service-owned file with mode 0600 and one hard link.",
+            ),
+            Self::UnsafeStatePath(UnsupportedPlatform) => {
+                Some("Protected SQLite state is unavailable on this platform.")
+            }
+            _ => None,
+        }
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::InvalidEnrollment => "invalid_enrollment",
@@ -81,7 +112,7 @@ impl StoreError {
             Self::SubscriptionInactive => "subscription_inactive",
             Self::CapacityExceeded => "capacity_exceeded",
             Self::QueueFull => "queue_full",
-            Self::UnsafeStatePath => "unsafe_file",
+            Self::UnsafeStatePath(_) => "unsafe_file",
             Self::FutureSchema => "state_unavailable",
             Self::StateUnavailable => "state_unavailable",
             Self::InvalidSession => "invalid_session",
@@ -1732,10 +1763,12 @@ fn state_parent(path: &Path) -> &Path {
 fn sqlite_state_path(path: &Path) -> Result<std::path::PathBuf> {
     // Make the filename literal for SQLite, which recognizes relative paths
     // starting with "file:" as URIs. Resolve ancestors for SQLite's NOFOLLOW.
-    let filename = path.file_name().ok_or(StoreError::UnsafeStatePath)?;
+    let filename = path
+        .file_name()
+        .ok_or(StoreError::UnsafeStatePath(StatePathProblem::InvalidPath))?;
     Ok(state_parent(path)
         .canonicalize()
-        .map_err(|_| StoreError::UnsafeStatePath)?
+        .map_err(|_| StoreError::UnsafeStatePath(StatePathProblem::Directory))?
         .join(filename))
 }
 
@@ -1751,15 +1784,15 @@ pub(crate) fn open_state_connection(path: &Path) -> Result<Connection> {
 fn protected_state_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-    let bad = |_| StoreError::UnsafeStatePath;
+    use StatePathProblem::{Database, Directory, InvalidPath, Sidecar};
     if path.file_name().is_none() || path.to_str() == Some(":memory:") {
-        return Err(StoreError::UnsafeStatePath);
+        return Err(StoreError::UnsafeStatePath(InvalidPath));
     }
     if !create {
         match fs::symlink_metadata(path) {
             Ok(_) => (),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(bad(e)),
+            Err(_) => return Err(StoreError::UnsafeStatePath(Database)),
         }
     }
     let parent = state_parent(path);
@@ -1768,14 +1801,15 @@ fn protected_state_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
             .recursive(true)
             .mode(0o700)
             .create(parent)
-            .map_err(bad)?;
+            .map_err(|_| StoreError::UnsafeStatePath(Directory))?;
     }
     let uid = unsafe { libc::geteuid() };
     let owner_write_optional = if create { 0 } else { 0o200 };
     let mode = |meta: &fs::Metadata| (meta.mode() & 0o7777) | owner_write_optional;
-    let parent_meta = fs::symlink_metadata(parent).map_err(bad)?;
+    let parent_meta =
+        fs::symlink_metadata(parent).map_err(|_| StoreError::UnsafeStatePath(Directory))?;
     if !parent_meta.is_dir() || parent_meta.uid() != uid || mode(&parent_meta) != 0o700 {
-        return Err(StoreError::UnsafeStatePath);
+        return Err(StoreError::UnsafeStatePath(Directory));
     }
     let file = match fs::OpenOptions::new()
         .read(true)
@@ -1787,29 +1821,33 @@ fn protected_state_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
     {
         Ok(file) => file,
         Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(bad(e)),
+        Err(_) => return Err(StoreError::UnsafeStatePath(Database)),
     };
-    let meta = file.metadata().map_err(bad)?;
+    let meta = file
+        .metadata()
+        .map_err(|_| StoreError::UnsafeStatePath(Database))?;
     if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || mode(&meta) != 0o600 {
-        return Err(StoreError::UnsafeStatePath);
+        return Err(StoreError::UnsafeStatePath(Database));
     }
     for suffix in ["-journal", "-wal", "-shm"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
         match fs::symlink_metadata(Path::new(&sidecar)) {
             Ok(m) if !m.is_file() || m.uid() != uid || m.nlink() != 1 || mode(&m) != 0o600 => {
-                return Err(StoreError::UnsafeStatePath)
+                return Err(StoreError::UnsafeStatePath(Sidecar))
             }
             Ok(_) => (),
             Err(e) if e.kind() == ErrorKind::NotFound => (),
-            Err(_) => return Err(StoreError::UnsafeStatePath),
+            Err(_) => return Err(StoreError::UnsafeStatePath(Sidecar)),
         }
     }
     Ok(Some(file))
 }
 #[cfg(not(unix))]
 fn protected_state_file(_: &Path, _: bool) -> Result<Option<fs::File>> {
-    Err(StoreError::UnsafeStatePath)
+    Err(StoreError::UnsafeStatePath(
+        StatePathProblem::UnsupportedPlatform,
+    ))
 }
 
 fn verify_connection_schema(db: &Connection) -> Result<()> {
@@ -5112,25 +5150,25 @@ mod tests {
         symlink(dir.path(), &linked).unwrap();
         assert!(matches!(
             PushStore::open(&linked),
-            Err(StoreError::UnsafeStatePath)
+            Err(StoreError::UnsafeStatePath(StatePathProblem::Database))
         ));
         let hard = dir.0.join("hard.sqlite");
         fs::hard_link(dir.path(), &hard).unwrap();
         assert!(matches!(
             PushStore::open(&hard),
-            Err(StoreError::UnsafeStatePath)
+            Err(StoreError::UnsafeStatePath(StatePathProblem::Database))
         ));
         fs::remove_file(hard).unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
             PushStore::open(dir.path()),
-            Err(StoreError::UnsafeStatePath)
+            Err(StoreError::UnsafeStatePath(StatePathProblem::Database))
         ));
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(
             PushStore::open(dir.path()),
-            Err(StoreError::UnsafeStatePath)
+            Err(StoreError::UnsafeStatePath(StatePathProblem::Directory))
         ));
     }
 
