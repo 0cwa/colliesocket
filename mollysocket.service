@@ -1,5 +1,5 @@
 [Unit]
-Description=MollySocket
+Description=CollieSocket relay
 After=network-online.target mollysocket-vapid.service
 Wants=mollysocket-vapid.service
 

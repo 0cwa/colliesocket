@@ -16,7 +16,12 @@ mod test;
 mod vapid;
 
 #[derive(Parser)]
-#[command(author, version, about, long_about = None)]
+#[command(
+    author,
+    version,
+    about = "CollieSocket relay (downstream of MollySocket)",
+    long_about = None
+)]
 #[command(infer_subcommands = true)]
 struct Cli {
     /// Sets a custom config file
@@ -231,11 +236,25 @@ pub fn print_result(result: Result<serde_json::Value, &'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
     use log::{Level, LevelFilter, Log, Metadata, Record};
     use std::{
         io::Write,
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn help_brands_colliesocket_without_renaming_the_command() {
+        let mut command = Cli::command();
+        assert_eq!(command.get_name(), "mollysocket");
+        let help = command.render_long_help().to_string();
+        assert!(help.contains("CollieSocket relay (downstream of MollySocket)"));
+        for executable in ["mollysocket", "ms", "colliesocket"] {
+            let cli = Cli::try_parse_from([executable, "-c", "example.toml", "server"]).unwrap();
+            assert_eq!(cli.config, Some(PathBuf::from("example.toml")));
+            assert!(matches!(cli.command, Command::Server {}));
+        }
+    }
 
     fn logger(specification: Option<&str>, verbosity: u8) -> ApplicationLogger {
         ApplicationLogger {
