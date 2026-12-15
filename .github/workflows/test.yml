@@ -38,7 +38,7 @@ jobs:
       - name: QR pairing v1 conformance
         run: python3 contracts/pairing/v1/tools/conformance.py
       - name: Clippy for the push crate, tests and fixture generator
-        run: cargo +1.90.0 clippy --locked --manifest-path crates/colliesocket-push/Cargo.toml --all-targets --no-deps
+        run: cargo +1.90.0 clippy --locked --manifest-path crates/colliesocket-push/Cargo.toml --all-targets --no-deps -- -D warnings
       - name: Published vector and independent decryption
         run: |
           cargo +1.90.0 fmt --manifest-path crates/colliesocket-push/Cargo.toml -- --check
@@ -64,12 +64,19 @@ jobs:
           rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
           python3 -m pip install -r contracts/pairing/v1/tools/requirements.txt -r crates/colliesocket-push/tools/requirements.txt
       - name: Format, public image pins and locked unit tests
+        shell: bash
         run: |
+          set -euo pipefail
           cargo +1.90.0 fmt --all -- --check
           python3 tools/image/check-pins.py
-          cargo +1.90.0 test --locked
+          out=$(mktemp)
+          trap 'rm -f "$out"' EXIT
+          cargo +1.90.0 test --locked | tee "$out"
+          passed=$(grep -oE '[0-9]+ passed' "$out" | awk '{s+=$1} END {print s+0}')
+          echo "Total passed unit tests: $passed"
+          test "$passed" -gt 0
       - name: Clippy for the server and tests
-        run: cargo +1.90.0 clippy --locked --all-targets --no-deps
+        run: cargo +1.90.0 clippy --locked --all-targets --no-deps -- -D warnings
       - name: Synthetic CLI, transport and independent decryption
         shell: bash
         run: |
@@ -108,11 +115,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo +1.90.0 test --locked --features test-signal
+          out=$(mktemp)
+          trap 'rm -f "$out"' EXIT
+          cargo +1.90.0 test --locked --features test-signal | tee "$out"
+          passed=$(grep -oE '[0-9]+ passed' "$out" | awk '{s+=$1} END {print s+0}')
+          echo "Total passed test-signal unit tests: $passed"
+          test "$passed" -gt 0
           cargo +1.90.0 build --locked --features test-signal
           python3 tests/signal_e2e.py --binary target/debug/mollysocket --output "$RUNNER_TEMP/colliesocket-signal-e2e.json"
       - name: Clippy for the test-only Signal feature
-        run: cargo +1.90.0 clippy --locked --all-targets --features test-signal --no-deps
+        run: cargo +1.90.0 clippy --locked --all-targets --features test-signal --no-deps -- -D warnings
       - name: Release excludes overrides with all features and debug assertions
         env:
           CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
