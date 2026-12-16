@@ -24,10 +24,14 @@ pub async fn run() -> Result<(), &'static str> {
     let sigterm = terms.recv();
     #[cfg(not(unix))]
     let sigterm = std::future::pending::<()>();
+    // Claim READY_LISTEN_FD (or bind ready_port) before launching Rocket or any
+    // other socket-opening task so a closed inherited FD number cannot be reused
+    // by another listener and double-owned by from_raw_fd.
+    let ready_listener = ready::bind().await.map_err(|_| "state_unavailable")?;
     tokio::select! {
         _=signal::ctrl_c()=>Ok(()),
         _=sigterm=>Ok(()),
-        result=ready::serve()=>result.map_err(|_|"state_unavailable"),
+        result=ready::serve(ready_listener)=>result.map_err(|_|"state_unavailable"),
         result=web::launch()=>result,
         _=connections::run()=>Err("state_unavailable"),
         _=crate::push::run()=>Err("state_unavailable"),

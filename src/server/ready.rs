@@ -15,15 +15,18 @@ pub fn healthy(heartbeat: i64, now: i64) -> bool {
 #[cfg(unix)]
 pub const READY_LISTEN_FD: &str = "READY_LISTEN_FD";
 
-pub async fn serve() -> std::io::Result<()> {
+pub async fn bind() -> std::io::Result<TcpListener> {
     #[cfg(unix)]
     if let Some(value) = std::env::var_os(READY_LISTEN_FD) {
-        let listener = inherited::take(&value).inspect_err(|_| {
+        return inherited::take(&value).inspect_err(|_| {
             log::error!("ready_listen_fd_invalid");
-        })?;
-        return serve_on(listener).await;
+        });
     }
-    serve_on(TcpListener::bind((Ipv4Addr::LOCALHOST, config::get_ready_port())).await?).await
+    TcpListener::bind((Ipv4Addr::LOCALHOST, config::get_ready_port())).await
+}
+
+pub async fn serve(listener: TcpListener) -> std::io::Result<()> {
+    serve_on(listener).await
 }
 
 async fn serve_on(listener: TcpListener) -> std::io::Result<()> {
@@ -110,6 +113,10 @@ mod inherited {
         if socket_option(fd, libc::SO_TYPE)? != libc::SOCK_STREAM
             || socket_option(fd, libc::SO_ACCEPTCONN)? == 0
         {
+            return Err(invalid());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if socket_option(fd, libc::SO_PROTOCOL)? != libc::IPPROTO_TCP {
             return Err(invalid());
         }
         // SAFETY: storage and length describe a writable sockaddr_storage.
