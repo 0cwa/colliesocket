@@ -1,0 +1,74 @@
+name: Nightly property verification
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: colliesocket-nightly
+  cancel-in-progress: false
+
+jobs:
+  nightly-properties:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check whether main changed in the last 25 hours
+        id: gate
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last_commit=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          age=$(( now - last_commit ))
+          if (( age <= 90000 )); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No commit in the last 25h (age=${age}s); skipping scheduled nightly."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install pinned Rust toolchain
+        if: steps.gate.outputs.run == 'true'
+        run: rustup toolchain install 1.90.0 --profile minimal
+
+      - name: Run fresh-seed colliesocket-push property tests
+        if: steps.gate.outputs.run == 'true'
+        env:
+          COLLIE_PROPERTY_RUNS: '2000'
+        run: |
+          set -euo pipefail
+          seed=$(date +%s)
+          echo "Using COLLIE_PROPERTY_SEED=$seed COLLIE_PROPERTY_RUNS=$COLLIE_PROPERTY_RUNS"
+          out=$(COLLIE_PROPERTY_SEED="$seed" cargo +1.90.0 test --locked --manifest-path crates/colliesocket-push/Cargo.toml --test properties 2>&1)
+          printf '%s\n' "$out"
+          passed=$(printf '%s\n' "$out" | grep -oE '[0-9]+ passed' | awk '{s += $1} END {print s + 0}')
+          echo "Total property tests passed: $passed"
+          test "$passed" -gt 0
+
+      - name: Report nightly failure in single tracking issue
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="Nightly property verification failure"
+          body="Scheduled nightly run failed on commit \`${{ github.sha }}\`: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          existing=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "${{ github.repository }}" --body "$body"
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$title" --body "$body"
+          fi
