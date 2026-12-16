@@ -575,7 +575,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     };
     let (result, ()) = timeout(Duration::from_secs(20), async {
         tokio::join!(
-            socket.connect(native_tls::TlsConnector::new().unwrap()),
+            socket.connect(crate::ws::tls::build_tls_connector().unwrap()),
             server
         )
     })
@@ -608,7 +608,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     };
     let _ = timeout(Duration::from_secs(10), async {
         tokio::join!(
-            socket.connect(native_tls::TlsConnector::new().unwrap()),
+            socket.connect(crate::ws::tls::build_tls_connector().unwrap()),
             server
         )
     })
@@ -657,7 +657,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     };
     let _ = timeout(Duration::from_secs(10), async {
         tokio::join!(
-            socket.connect(native_tls::TlsConnector::new().unwrap()),
+            socket.connect(crate::ws::tls::build_tls_connector().unwrap()),
             server
         )
     })
@@ -703,7 +703,7 @@ async fn fake_signal_rotates_endpoint_before_ack_and_rejects_replay_and_forgery(
     };
     let _ = timeout(Duration::from_secs(10), async {
         tokio::join!(
-            replacement.connect(native_tls::TlsConnector::new().unwrap()),
+            replacement.connect(crate::ws::tls::build_tls_connector().unwrap()),
             server
         )
     })
