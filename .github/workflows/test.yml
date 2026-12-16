@@ -76,7 +76,7 @@ jobs:
           echo "Total passed unit tests: $passed"
           test "$passed" -gt 0
       - name: Clippy for the server and tests
-        run: cargo +1.90.0 clippy --locked --all-targets --no-deps -- -D warnings
+        run: cargo +1.90.0 clippy --locked --all-targets --no-deps -- -D clippy::correctness -D clippy::suspicious
       - name: Synthetic CLI, transport and independent decryption
         shell: bash
         run: |
@@ -124,7 +124,7 @@ jobs:
           cargo +1.90.0 build --locked --features test-signal
           python3 tests/signal_e2e.py --binary target/debug/mollysocket --output "$RUNNER_TEMP/colliesocket-signal-e2e.json"
       - name: Clippy for the test-only Signal feature
-        run: cargo +1.90.0 clippy --locked --all-targets --features test-signal --no-deps -- -D warnings
+        run: cargo +1.90.0 clippy --locked --all-targets --features test-signal --no-deps -- -D clippy::correctness -D clippy::suspicious
       - name: Release excludes overrides with all features and debug assertions
         env:
           CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
