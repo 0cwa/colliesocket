@@ -16,6 +16,8 @@ use url::{Host, Origin, Url};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const LEGACY_WAKE: &[u8] = br#"{"urgent":true}"#;
 lazy_static! {
+    /// `None` when there is no readable resolver configuration, as on Android,
+    /// which has no /etc/resolv.conf. `resolve_domain` then asks the platform.
     static ref RESOLVER: Option<TokioAsyncResolver> =
         TokioAsyncResolver::tokio_from_system_conf().ok();
 }
@@ -152,20 +154,35 @@ async fn checked_client(url: &Url, allowed: Option<&Origin>) -> Result<reqwest::
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(REQUEST_TIMEOUT);
     if !is_explicit_origin(url, allowed) {
-        let addresses = url
-            .resolve_allowed()
-            .await?
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect::<Vec<_>>();
-        if addresses.is_empty() {
-            return Err(eyre!(Error::HostNotAllowed));
-        }
-        builder = builder
-            .dns_resolver(Arc::new(ResolveNothing))
-            .resolve_to_addrs(url.host_str().ok_or(Error::InvalidEndpoint)?, &addresses);
+        let addresses = url.resolve_allowed().await?;
+        builder = pin_to(
+            builder,
+            url.host_str().ok_or(Error::InvalidEndpoint)?,
+            port,
+            &addresses,
+        )?;
     }
     builder.build().map_err(|_| eyre!(Error::ClientUnavailable))
+}
+
+/// Connects `host` only to the checked addresses; every other name fails closed,
+/// so the send cannot re-resolve to a different (rebound) address.
+fn pin_to(
+    builder: reqwest::ClientBuilder,
+    host: &str,
+    port: u16,
+    addresses: &[IpAddr],
+) -> Result<reqwest::ClientBuilder> {
+    if addresses.is_empty() {
+        return Err(eyre!(Error::HostNotAllowed));
+    }
+    let addresses = addresses
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, port))
+        .collect::<Vec<_>>();
+    Ok(builder
+        .dns_resolver(Arc::new(ResolveNothing))
+        .resolve_to_addrs(host, &addresses))
 }
 
 /// Tests supply explicit policy without racing global configuration.
@@ -249,6 +266,41 @@ fn global_unicast(ip: &IpAddr) -> bool {
         IpAddr::V6(ip) => global_v6(ip),
     }
 }
+/// Keeps global unicast addresses once each, in resolver order.
+fn allowed_addresses(ips: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut allowed = Vec::new();
+    for ip in ips.into_iter().filter(global_unicast) {
+        if !allowed.contains(&ip) {
+            allowed.push(ip);
+        }
+    }
+    allowed
+}
+async fn resolve_domain(
+    resolver: Option<&TokioAsyncResolver>,
+    domain: &str,
+) -> Result<Vec<IpAddr>> {
+    match resolver {
+        Some(resolver) => {
+            resolver
+                .lookup_ip(domain)
+                .await
+                .map_err(|_| Error::HostNotAllowed)?
+                .resolve_allowed()
+                .await
+        }
+        None => platform_lookup(domain).await,
+    }
+}
+/// Fallback when no resolver configuration exists. On Android this goes through
+/// Bionic and netd, so Private DNS applies. The answer gets the same address
+/// filter, and `pin_to` pins the result exactly like the configured resolver's.
+async fn platform_lookup(domain: &str) -> Result<Vec<IpAddr>> {
+    let answers = tokio::net::lookup_host((domain, 0))
+        .await
+        .map_err(|_| Error::HostNotAllowed)?;
+    Ok(allowed_addresses(answers.map(|address| address.ip())))
+}
 
 #[async_trait]
 pub trait ResolveAllowed {
@@ -273,16 +325,7 @@ impl ResolveAllowed for Url {
 impl ResolveAllowed for Host<&str> {
     async fn resolve_allowed(&self) -> Result<Vec<IpAddr>> {
         match self {
-            Host::Domain(domain) => {
-                RESOLVER
-                    .as_ref()
-                    .ok_or(Error::HostNotAllowed)?
-                    .lookup_ip(*domain)
-                    .await
-                    .map_err(|_| Error::HostNotAllowed)?
-                    .resolve_allowed()
-                    .await
-            }
+            Host::Domain(domain) => resolve_domain(RESOLVER.as_ref(), domain).await,
             Host::Ipv4(ip) if global_v4(ip) => Ok(vec![IpAddr::V4(*ip)]),
             Host::Ipv6(ip) if global_v6(ip) => Ok(vec![IpAddr::V6(*ip)]),
             _ => Err(eyre!(Error::HostNotAllowed)),
@@ -292,7 +335,7 @@ impl ResolveAllowed for Host<&str> {
 #[async_trait]
 impl ResolveAllowed for LookupIp {
     async fn resolve_allowed(&self) -> Result<Vec<IpAddr>> {
-        Ok(self.iter().filter(global_unicast).collect())
+        Ok(allowed_addresses(self.iter()))
     }
 }
 
@@ -423,6 +466,104 @@ mod tests {
             .resolve(reqwest::dns::Name::from_str("untrusted.example").unwrap())
             .await
             .is_err());
+    }
+    #[test]
+    fn allowed_addresses_filter_and_deduplicate() {
+        let answers = [
+            "127.0.0.1",
+            "8.8.8.8",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "8.8.8.8",
+            "::1",
+            "fe80::1",
+            "2606:4700:4700::1111",
+        ]
+        .map(|address| address.parse::<IpAddr>().unwrap());
+        assert_eq!(
+            allowed_addresses(answers),
+            [
+                "8.8.8.8".parse::<IpAddr>().unwrap(),
+                "2606:4700:4700::1111".parse().unwrap()
+            ]
+        );
+    }
+    /// With no resolver configuration (Android), names go to the platform
+    /// resolver. Numeric names take the same getaddrinfo path without network.
+    #[tokio::test]
+    async fn platform_fallback_keeps_public_and_drops_special_addresses() {
+        for public in ["8.8.8.8", "2606:4700:4700::1111"] {
+            assert_eq!(
+                resolve_domain(None, public).await.unwrap(),
+                vec![public.parse::<IpAddr>().unwrap()]
+            );
+        }
+        for special in [
+            "localhost",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+        ] {
+            let result = resolve_domain(None, special).await;
+            assert!(
+                !matches!(&result, Ok(ips) if !ips.is_empty()),
+                "kept {special}: {result:?}"
+            );
+        }
+        assert!(resolve_domain(None, "unresolvable.invalid").await.is_err());
+    }
+    #[tokio::test]
+    #[ignore = "manual probe; requires DNS and network access"]
+    async fn platform_fallback_resolves_public_name() {
+        let ips = resolve_domain(None, "example.com").await.unwrap();
+        assert!(!ips.is_empty());
+        assert!(ips.iter().all(global_unicast));
+    }
+    #[tokio::test]
+    async fn pinned_client_connects_only_to_checked_addresses() {
+        assert!(pin_to(reqwest::ClientBuilder::new(), "pinned.invalid", 443, &[]).is_err());
+        let (url, captured, thread) = capture_once(
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+        let port = url.port().unwrap();
+        let address = url.host_str().unwrap().parse::<IpAddr>().unwrap();
+        let client = pin_to(
+            reqwest::ClientBuilder::new().no_proxy(),
+            "pinned.invalid",
+            port,
+            &[address],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        // `.invalid` never resolves, so reaching the listener proves the pin.
+        let response = client
+            .post(format!("http://pinned.invalid:{port}/synthetic"))
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        let captured = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread.join().unwrap();
+        assert_eq!(captured.start, "POST /synthetic HTTP/1.1");
+        // Any other name is never resolved, not even through the platform.
+        let error = client
+            .post(format!("http://localhost:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("unpinned_destination"));
     }
     #[test]
     fn validates_frame_budget_ttl_and_fixed_legacy_payload() {

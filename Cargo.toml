@@ -35,11 +35,14 @@ http = "1.4.0"
 ip_rfc = "0.1.0"
 lazy_static = "1.5.0"
 log = "0.4.29"
-native-tls = "0.2.14"
 prost = "0.14"
 reqwest = { version = "0.13.1", features = ["json", "native-tls"]}
 serde = { version = "1.0.228", features = ["derive"]}
-tokio-tungstenite = { version = "0.28.0", features = ["native-tls", "url"] }
+# The Signal WebSocket uses rustls with only Signal's root CA (src/ws/tls.rs).
+# native-tls is not used there: on Android it reloads system roots after
+# disable_built_in_roots, which would undo the pin.
+rustls = { version = "0.23.37", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["connect", "handshake", "__rustls-tls", "url"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 url = "2.5.8"
 rusqlite = { version = "0.38.0", features = ["bundled"] }
@@ -58,6 +61,10 @@ qrcodegen = "1.8.0"
 base64 = "0.22.1"
 openssl = "0.10.75"
 jwt-simple = { version = "0.12.14", default-features = false, features = ["pure-rust"] }
+
+# Android has no system OpenSSL; desktop keeps the dynamically linked one.
+[target.'cfg(target_os = "android")'.dependencies]
+openssl = { version = "0.10.75", features = ["vendored"] }
 
 [dev-dependencies]
 proptest = "=1.7.0"

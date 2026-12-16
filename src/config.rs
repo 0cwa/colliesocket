@@ -37,7 +37,7 @@ struct Config {
     test_signal_ca: Option<String>,
     #[cfg(all(feature = "test-signal", debug_assertions, colliesocket_test_signal))]
     #[serde(skip)]
-    test_signal_root: Option<native_tls::Certificate>,
+    test_signal_root: Option<rustls::pki_types::CertificateDer<'static>>,
     allowed_endpoints: Vec<String>,
     required_endpoint_queries: Vec<String>,
     allowed_uuids: Vec<String>,
@@ -138,7 +138,7 @@ pub fn get_ws_endpoint() -> &'static str {
 }
 
 #[cfg(all(feature = "test-signal", debug_assertions, colliesocket_test_signal))]
-pub(crate) fn get_test_signal_root() -> Option<native_tls::Certificate> {
+pub(crate) fn get_test_signal_root() -> Option<rustls::pki_types::CertificateDer<'static>> {
     // TLS unit tests can build the pinned connector before configuration loads.
     CONFIG
         .get()
@@ -369,7 +369,11 @@ impl Config {
         if let Some(path) = &self.test_signal_ca {
             let pem = crate::enrollment::read_protected_file(std::path::Path::new(path), 16 * 1024)
                 .map_err(|_| ())?;
-            self.test_signal_root = Some(native_tls::Certificate::from_pem(&pem).map_err(|_| ())?);
+            use rustls::pki_types::{pem::PemObject, CertificateDer};
+            let root = CertificateDer::from_pem_slice(&pem).map_err(|_| ())?;
+            // Parse it as a trust anchor now so a bad file fails at startup.
+            crate::ws::tls::pinned_config([root.clone()]).map_err(|_| ())?;
+            self.test_signal_root = Some(root);
         }
         Ok(())
     }
@@ -649,11 +653,12 @@ mod tests {
         cfg.test_signal_ca = Some(path.to_str().unwrap().into());
         cfg.load_test_signal_root().unwrap();
         assert_eq!(
-            cfg.test_signal_root.as_ref().unwrap().to_der().unwrap(),
-            native_tls::Certificate::from_pem(pem)
+            cfg.test_signal_root.as_deref().unwrap(),
+            openssl::x509::X509::from_pem(pem)
                 .unwrap()
                 .to_der()
                 .unwrap()
+                .as_slice()
         );
 
         let fifo = directory.join("root.fifo");

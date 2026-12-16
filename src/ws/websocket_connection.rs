@@ -2,7 +2,6 @@ use async_trait::async_trait;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use eyre::{eyre, Result};
 use futures_util::{pin_mut, select, FutureExt, SinkExt, StreamExt, TryStreamExt};
-use native_tls::TlsConnector;
 use prost::Message;
 use std::{
     fmt::{Display, Formatter},
@@ -16,7 +15,7 @@ use tokio_tungstenite::{
         protocol::{self, frame::coding::CloseCode, CloseFrame},
         ClientRequestBuilder,
     },
-    Connector::NativeTls,
+    Connector,
 };
 
 use super::proto_websocketresources::{
@@ -85,7 +84,7 @@ pub trait WebSocketConnection {
 
     /// Connect to the server and handle messages
     /// Returns HTTP Error, or ConnectedElseWhere or () if disconnected normally
-    async fn connect(&mut self, tls_connector: TlsConnector) -> Result<()> {
+    async fn connect(&mut self, tls_connector: Connector) -> Result<()> {
         let request = ClientRequestBuilder::new(self.get_url().parse()?)
             .with_header("X-Signal-Agent", "\"OWA\"")
             .with_header("User-Agent", USER_AGENT)
@@ -98,7 +97,7 @@ pub trait WebSocketConnection {
             request,
             None,
             false,
-            Some(NativeTls(tls_connector)),
+            Some(tls_connector),
         )
         .await?;
 
@@ -407,7 +406,7 @@ mod tests {
             let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
             websocket.close(None).await.unwrap();
         };
-        let connector = TlsConnector::new().unwrap();
+        let connector = crate::ws::tls::build_tls_connector().unwrap();
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(connection.connect(connector), peer)
         })
