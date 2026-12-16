@@ -195,6 +195,13 @@ a public port mapping or reverse proxy. A successful readiness check does not
 test Signal, Android, the distributor, or delivery. See
 [`src/server/ready.rs`](../src/server/ready.rs).
 
+On Unix, a supervisor can bind the readiness socket itself and pass it in:
+set `READY_LISTEN_FD` to the number of an inherited, listening TCP socket bound
+to a loopback address, and readiness is served on it instead of binding
+`ready_port`. This is for supervisors that cannot see which process owns a
+port, such as Android 10 and later. The server exits at startup if the number
+is not such a socket. Use the same port as `ready_port` so `ready` still works.
+
 ## Rotation, stale endpoints, and bounded recovery
 
 For a v1 enrollment, an endpoint, P-256 key, auth secret, instance, or credential
