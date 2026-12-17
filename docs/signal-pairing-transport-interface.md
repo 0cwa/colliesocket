@@ -98,7 +98,9 @@ An `add_receiver` run prints one `offer` event.
 one over 11,264 bytes (`input_too_large`). The session stays active, so the
 phone can correct the problem and send again; another `offer` event with a
 new address follows. `error` is any pairing/v1 request or v3 import code
-other than the terminal codes listed under `result`. Show it to the user.
+other than `session_expired` and `session_consumed`. It can be
+`invalid_session` when the request names another session (for example a QR
+from an older run): that does not end this session. Show it to the user.
 
 ### `result`
 
@@ -137,7 +139,7 @@ Failure:
 | `cancelled` | This run was cancelled, or someone ran `pairing cancel` on the session. | Cancelled. |
 | `session_expired` | The offer expired. | Expired. |
 | `session_consumed` | Another path used the session, for example `pairing submit` with a pasted request. If Pack submitted it, use that receipt and ignore this result. | Consumed. |
-| `invalid_session` | The session is unknown or was replaced. | Unusable. |
+| `invalid_session` | This listener's own session is unknown or was replaced. A delivered request for another session is a `rejected` event instead. | Unusable. |
 | other codes | A `pairing create` error, such as `invalid_offer`, `not_found` (no encrypted bridge for the account), `capacity_exceeded` or `state_unavailable`. | None. |
 
 ## Exit codes
@@ -185,7 +187,8 @@ second.
    parsing, passes the exact bytes to pairing/v1 bound to this session and
    intent, then acknowledges with status 200 (413 when too large) and closes.
    A request for another session gets `invalid_session`, and one with intent
-   `add_receiver` gets `unsupported_intent`, before any lookup.
+   `add_receiver` gets `unsupported_intent`, before any lookup; both are
+   `rejected` events and the session stays active.
 5. The listener prints `result`, or `rejected` and a new `offer`.
 
 The listener answers keepalives and sends `GET /v1/keepalive` every 30

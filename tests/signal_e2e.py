@@ -591,6 +591,7 @@ class SignalHarness(Harness):
                     (b" " * 11265, 413, "input_too_large"),
                     (compact(forged), 200, "invalid_envelope"),
                     (compact({**request, "intent": "add_receiver"}), 200, "unsupported_intent"),
+                    (compact({**request, "session_id": str(uuid.uuid4())}), 200, "invalid_session"),
                 ]:
                     response = signal.wait_response(signal.deliver(body))
                     require(response.get(2) == status, "provisioning message acknowledgement status differs")
@@ -598,7 +599,7 @@ class SignalHarness(Harness):
                             f"relayed request was not rejected with {code}")
                     address = next_address(address)
                 require(state(config, session) == "active", "a rejected relayed request closed the session")
-                self.mark("oversize, unauthenticated and add_receiver relays are rejected with pairing codes; the session stays active under a new address")
+                self.mark("oversize, unauthenticated, add_receiver and other-session relays are rejected with pairing codes; the session stays active under a new address")
 
                 signal.wait_ack(signal.deliver(compact(request)))
                 result = listener.event("result")

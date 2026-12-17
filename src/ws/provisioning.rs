@@ -306,12 +306,13 @@ pub(crate) enum Outcome {
     Failed(&'static str),
 }
 
-/// Codes after which this session can never accept a request.
+/// Codes after which this session can never accept a request. Both come from
+/// this listener's own session row. `invalid_session` is not one: a request
+/// naming another session gets it before any lookup, and anyone holding the
+/// QR could send one. The listener's session watch ends the run when its own
+/// session becomes unknown or unusable.
 fn terminal(code: &str) -> bool {
-    matches!(
-        code,
-        "session_expired" | "session_consumed" | "invalid_session"
-    )
+    matches!(code, "session_expired" | "session_consumed")
 }
 
 /// Open addresses one after another until `submit` accepts a request, the
@@ -642,7 +643,7 @@ mod tests {
                 .await
                 .unwrap();
             expect_response(&mut third, 5, 200).await;
-            // A terminal rejection ends the session.
+            // A request for another session is rejected; this one stays open.
             let mut fourth = accept(&listener).await;
             fourth
                 .send(address_frame("fourth-address", 6))
@@ -650,10 +651,24 @@ mod tests {
                 .unwrap();
             expect_response(&mut fourth, 6, 200).await;
             fourth
-                .send(request("PUT", "/v1/message", Some(b"late".to_vec()), 7))
+                .send(request(
+                    "PUT",
+                    "/v1/message",
+                    Some(b"other-session".to_vec()),
+                    7,
+                ))
                 .await
                 .unwrap();
             expect_response(&mut fourth, 7, 200).await;
+            // A terminal rejection ends the session.
+            let mut fifth = accept(&listener).await;
+            fifth.send(address_frame("fifth-address", 8)).await.unwrap();
+            expect_response(&mut fifth, 8, 200).await;
+            fifth
+                .send(request("PUT", "/v1/message", Some(b"late".to_vec()), 9))
+                .await
+                .unwrap();
+            expect_response(&mut fifth, 9, 200).await;
         })
         .await;
         let socket = ProvisioningSocket::open(&url, connector()).await.unwrap();
@@ -668,10 +683,10 @@ mod tests {
             move |body| {
                 seen.lock().unwrap().push(body.clone());
                 async move {
-                    Err(if body == b"forged" {
-                        "invalid_envelope"
-                    } else {
-                        "session_consumed"
+                    Err(match body.as_slice() {
+                        b"forged" => "invalid_envelope",
+                        b"other-session" => "invalid_session",
+                        _ => "session_consumed",
                     })
                 }
             },
@@ -692,11 +707,17 @@ mod tests {
                 "address:third-address",
                 "rejected:invalid_envelope",
                 "address:fourth-address",
+                "rejected:invalid_session",
+                "address:fifth-address",
             ]
         );
         assert_eq!(
             *submitted.lock().unwrap(),
-            vec![b"forged".to_vec(), b"late".to_vec()]
+            vec![
+                b"forged".to_vec(),
+                b"other-session".to_vec(),
+                b"late".to_vec()
+            ]
         );
         server.await.unwrap();
     }
