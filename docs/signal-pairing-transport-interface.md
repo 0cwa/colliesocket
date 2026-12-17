@@ -328,15 +328,32 @@ redelivers it; the session's expiry bounds those retries.
 
 ## Security notes
 
+- The full QR payload is a short-lived bearer credential. Its `offer` carries
+  the session ID and the session's ephemeral `server_public_key`, and that is
+  all a sender needs: anyone who has the QR before the session ends can seal
+  an enrollment of their own and, if host policy (`allowed_uuids`, allowed
+  endpoint origins) accepts its account and endpoint, consume the session.
+  Show the QR only on the host's own screen; do not log, screenshot, send or
+  store it, and cancel the session as soon as pairing is abandoned. Its expiry
+  (at most 600 seconds) and single use bound the exposure. For `add_receiver`
+  over Signal the bridge also requires the sender to be the account's own
+  ACI, but a request pasted into `pairing submit` has no such check.
+- What the pairing/v1 transcript verifies: the request is AES-GCM sealed under
+  a key agreed with this session's `server_public_key`, with the exact offer
+  (version, session ID, intent, expiry, host label, provider origin, VAPID
+  key, server key) and the sender's `client_public_key` as associated data.
+  An accepted request was therefore made by someone holding this offer, for
+  this session and intent, and was not altered in transit. It does not
+  identify the sender or show that the sender is the user's phone. The phone,
+  in turn, trusts the host only after the encrypted confirmation push.
 - Signal's provisioning service and message relay see only pairing/v1
-  ciphertext. The provisioning address and the QR are not secret: anyone who
-  sees the QR can send a request, and only the X25519 transcript
-  authenticates it. The listener's session binding and the bridge's sender,
-  intent and session checks narrow what a stray request can reach, but they
-  do not replace that authentication.
-- A failed delivery never ends a `pair_bridge` session, so a stranger who sees
-  the QR cannot use up the session with a bad request; they can make the
-  listener move to a new address, at most 32 times per session.
+  ciphertext. The provisioning address alone, without the offer, cannot
+  produce an acceptable request. The listener's session binding and the
+  bridge's sender, intent and session checks narrow what a stray request can
+  reach, but they do not replace the transcript check.
+- A failed delivery never ends a `pair_bridge` session, so a stranger who
+  learns the address cannot use up the session with a bad request; they can
+  make the listener move to a new address, at most 32 times per session.
 - Arguments, events and logs never contain enrollment credentials or private
   keys. `response` is ciphertext.
 
