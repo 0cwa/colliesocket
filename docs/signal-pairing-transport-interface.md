@@ -213,15 +213,53 @@ seconds. It never logs addresses, frames or request bytes.
    generation. Otherwise the run fails with `bridge_unavailable` or the
    create error, and no session exists.
 2. It prints `offer` with `bridge_device_id`.
-3. The linked device scans the QR, seals its v4 receiver enrollment and sends a
-   Signal message to its own account ACI, addressed to device
-   `bridge_device_id`, whose content is the [bridge frame](#bridge-frame). It
-   uses the same delivery path as `ControlFrameV4` and must not use sealed
-   sender: Signal sets the envelope's binary `source_service_id` from the
-   sender's credentials, and the bridge requires it.
+3. The linked device scans the QR, seals its v4 receiver enrollment and sends
+   the [bridge frame](#bridge-frame) to device `bridge_device_id` of its own
+   account, following [Sending the bridge frame](#sending-the-bridge-frame).
+   It must not use sealed sender: Signal sets the envelope's binary
+   `source_service_id` from the sender's credentials, and the bridge
+   requires it.
 4. The running bridge imports the receiver, queues its confirmation push and
    only then acknowledges the Signal message.
 5. The listener sees the session become `consumed` and prints `result`.
+
+### Sending the bridge frame
+
+The phone sends the frame exactly as it sends a `ControlFrameV4` endpoint
+update today (Collie IM's `sendControlMessage`, described for the control
+frame under "Placing the blob in the Signal send" in
+[encrypted-push/v2](../contracts/encrypted-push/v2/README.md)). Signal's
+server treats a send to the sender's own account as a sync send and checks it
+against every device of the account except the sending device; a request
+that lists only the bridge gets 409 (mismatched devices).
+
+1. One authenticated `PUT /v1/messages/{own ACI}`, not sealed sender, with
+   `urgent: false` and `online: false`.
+2. The `messages` array has exactly one entry for each device of the account
+   except the sending device: the primary phone (device 1), every other
+   linked device, and the bridge.
+3. The bridge's entry: `type` 1, `destinationDeviceId` equal to
+   `bridge_device_id`, `destinationRegistrationId` equal to the bridge
+   device's current registration ID, and `content` equal to the standard
+   padded base64 (RFC 4648, with `=`) of the frame bytes, with no further
+   encryption. The registration ID is the remote registration ID of the
+   sender's Signal session with that device; with no session, create one from
+   its pre-key bundle (`GET /v2/keys/{ACI}/{bridge_device_id}`, field
+   `registrationId`). Nothing is ever encrypted to that session.
+4. Every other entry: an ordinary Signal ciphertext for that device (type 1,
+   or 3 for a new session) of a `Content` holding a sync message with only
+   random padding, with that device's own registration ID. The frame never goes to any device but
+   the bridge.
+5. On 409, archive the sessions of extra devices and fetch pre-key bundles
+   for missing ones; on 410, archive the stale devices' sessions and refetch
+   their bundles. Then rebuild every entry and resend the identical frame;
+   only registration IDs may change. If the bridge device no longer exists,
+   the send fails: show the Share pairing request fallback.
+
+A successful send only means Signal accepted it; the phone completes on the
+v4 confirmation push.
+
+### Rejected frames
 
 The bridge does not report rejected frames to the listener. It acknowledges
 them, drops them without waking the phone, and logs the fixed text
