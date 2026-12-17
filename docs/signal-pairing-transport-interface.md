@@ -258,8 +258,10 @@ that lists only the bridge gets 409 (mismatched devices).
    the bridge.
 5. On 409, archive the sessions of extra devices and fetch pre-key bundles
    for missing ones; on 410, archive the stale devices' sessions and refetch
-   their bundles. Then rebuild every entry and resend the identical frame;
-   only registration IDs may change. If the bridge device no longer exists,
+   their bundles. Then rebuild the recipient list and resend. The bridge's
+   entry keeps the same device ID and identical frame bytes; only its
+   registration ID may change. Entries for the other devices are rebuilt as
+   in step 4 for the devices that now exist. If the bridge device no longer exists,
    the send fails: show the Share pairing request fallback.
 
 A successful send only means Signal accepted it; the phone completes on the
