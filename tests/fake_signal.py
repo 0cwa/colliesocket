@@ -10,6 +10,12 @@ configuration. wait_connected() verifies the HTTP upgrade and Basic credentials.
 send_envelope(bytes) accepts an arbitrary serialized Signal Envelope, including
 custom content needed by control-message tests, and returns the request ID used by
 wait_ack(id). signal_envelope() constructs ordinary urgent/nonurgent envelopes.
+
+FakeProvisioning(directory) serves Signal's unauthenticated provisioning socket at
+/v1/websocket/provisioning/ on the same URL prefix. Each connection receives a fresh
+synthetic address (PUT /v1/address); deliver(bytes) relays raw bytes as Signal does
+after a phone's PUT /v1/provisioning/{address}, and expire() closes like Signal's
+provisioning timeout.
 """
 
 import base64
@@ -17,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 from pathlib import Path
+import os
 import queue
 import socket
 import socketserver
@@ -244,10 +251,12 @@ class FakeSignal:
         )
         self.thread.start()
 
+    _target = b"GET /v1/websocket/ HTTP/1.1\r\n"
+
     def _handshake(self, stream, connection):
         """Validate the path, credentials and RFC6455 upgrade within 8192 header bytes."""
         request = stream.readline(8193)
-        _require(request == b"GET /v1/websocket/ HTTP/1.1\r\n", "unexpected websocket request target")
+        _require(request == self._target, "unexpected websocket request target")
         headers, length = {}, len(request)
         while True:
             line = stream.readline(8193)
@@ -355,15 +364,19 @@ class FakeSignal:
         self._send_frame(self._connection, _integer(1, 1) + _bytes(2, request))
         return request_id
 
-    def wait_ack(self, request_id, timeout=5):
-        """Require the matching 200/OK ACK by a deadline, retaining other request IDs."""
+    def wait_response(self, request_id, timeout=5):
+        """Return the client's response fields for one request, retaining other IDs."""
         deadline = time.monotonic() + timeout
         while request_id not in self._pending_acks:
             response = self._take(self._acks, max(0, deadline - time.monotonic()),
                                   "Signal envelope acknowledgement did not arrive")
             _require(1 in response, "Signal acknowledgement omitted its request ID")
             self._pending_acks[response[1]] = response
-        response = self._pending_acks.pop(request_id)
+        return self._pending_acks.pop(request_id)
+
+    def wait_ack(self, request_id, timeout=5):
+        """Require the matching 200/OK ACK by a deadline, retaining other request IDs."""
+        response = self.wait_response(request_id, timeout)
         _require(response.get(2) == 200 and response.get(3) == b"OK", "Signal envelope was not acknowledged OK")
         return response
 
@@ -387,3 +400,36 @@ class FakeSignal:
     def __exit__(self, *_):
         """Close the fixture even when an integration assertion fails."""
         self.close()
+
+
+class FakeProvisioning(FakeSignal):
+    """Signal's provisioning socket: no credentials, one fresh address per connection."""
+
+    _target = b"GET /v1/websocket/provisioning/ HTTP/1.1\r\n"
+
+    def __init__(self, directory, *, certificate_name="127.0.0.1"):
+        """Start the loopback TLS listener; the URL is the Signal websocket prefix."""
+        super().__init__(directory, "", certificate_name=certificate_name)
+        self._authorization = None
+        self.addresses = []
+        self.address_request_ids = []
+
+    def _handshake(self, stream, connection):
+        """Upgrade without credentials, then assign a provisioning address like Signal."""
+        super()._handshake(stream, connection)
+        address = base64.urlsafe_b64encode(os.urandom(16)).decode()
+        self._serial += 1
+        request = (_bytes(1, "PUT") + _bytes(2, "/v1/address") + _bytes(3, _bytes(1, address))
+                   + _integer(4, self._serial) + _bytes(5, "X-Signal-Timestamp:1"))
+        self.addresses.append(address)
+        self.address_request_ids.append(self._serial)
+        self._send_frame(connection, _integer(1, 1) + _bytes(2, request))
+
+    def deliver(self, body):
+        """Relay raw bytes as PUT /v1/message and return the request ID to wait_ack()."""
+        return self.send_envelope(body, path="/v1/message")
+
+    def expire(self):
+        """Close the current socket with 1000, as Signal's provisioning timeout does."""
+        _require(self._connection is not None, "expire requires a connected provisioning socket")
+        self._send_frame(self._connection, struct.pack("!H", 1000) + b"Timeout", opcode=8)
