@@ -2,6 +2,7 @@
 mod proto_signalservice;
 #[rustfmt::skip]
 mod proto_websocketresources;
+pub(crate) mod provisioning;
 mod signalwebsocket;
 pub(crate) mod tls;
 mod websocket_connection;

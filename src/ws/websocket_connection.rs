@@ -51,7 +51,7 @@ async fn queue_keepalive(sender: &mpsc::Sender<()>) -> Result<()> {
 /// UA: https://github.com/signalapp/Signal-Android/blob/c7ec3ab837b3c149d5579840317b1dc6cd4629f3/app/src/main/java/org/thoughtcrime/securesms/net/StandardUserAgentInterceptor.java#L12
 /// VERSION_NAME => take latest https://github.com/signalapp/Signal-Android/releases/latest
 /// Build.VERSION.SDK_INT => take last Android SDK
-const USER_AGENT: &'static str = "Signal-Android/8.3.4 Android/36";
+pub(super) const USER_AGENT: &str = "Signal-Android/8.3.4 Android/36";
 
 #[derive(Debug)]
 pub enum Error {
