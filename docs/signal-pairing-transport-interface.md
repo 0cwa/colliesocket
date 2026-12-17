@@ -95,9 +95,10 @@ An `add_receiver` run prints one `offer` event.
 ```
 
 `pair_bridge` only. Signal delivered a request that pairing/v1 rejected, or
-one over 11,264 bytes (`input_too_large`). The session stays active, so the
-phone can correct the problem and send again; another `offer` event with a
-new address follows. `error` is any pairing/v1 request or v3 import code
+one over 11,264 bytes (`input_too_large`; a WebSocket message over 32 KiB
+closes the socket instead, see the [sequence](#pair_bridge-sequence)). The
+session stays active, so the phone can correct the problem and send again;
+another `offer` event with a new address follows. `error` is any pairing/v1 request or v3 import code
 other than `session_expired` and `session_consumed`. It can be
 `invalid_session` when the request names another session (for example a QR
 from an older run): that does not end this session. Show it to the user.
@@ -195,6 +196,11 @@ second.
    `PUT /v1/message`. The listener refuses more than 11,264 bytes before
    parsing, passes the exact bytes to pairing/v1 bound to this session and
    intent, then acknowledges with status 200 (413 when too large) and closes.
+   The listener reads at most 32 KiB per WebSocket message before decoding
+   it. A larger message closes the socket without an acknowledgement and
+   without a `rejected` event; the listener moves to a new address and prints
+   `offer`, as after Signal's timeout. Only a request between 11,265 bytes and
+   that limit gets 413 and `input_too_large`.
    A request for another session gets `invalid_session`, and one with intent
    `add_receiver` gets `unsupported_intent`, before any lookup; both are
    `rejected` events and the session stays active.
