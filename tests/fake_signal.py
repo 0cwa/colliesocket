@@ -31,6 +31,7 @@ import ssl
 import struct
 import threading
 import time
+import uuid
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -125,11 +126,21 @@ def _bytes(field, value):
 
 
 def signal_envelope(*, urgent=True, content=b"SYNTHETIC-SIGNAL-CONTENT-CANARY",
-                    source_service_id=None, destination_service_id=None):
-    """Encode a ciphertext Envelope; content may be any synthetic per-device blob."""
+                    source_service_id=None, destination_service_id=None, legacy_source_service_id=None):
+    """Encode a ciphertext Envelope as current Signal-Server does.
+
+    `source_service_id` is a UUID string sent as the binary service ID in field
+    19 (16 bytes for an ACI), or raw bytes (for example a 17-byte PNI). Signal
+    retired the string field 11; `legacy_source_service_id` still emits it so a
+    test can show it is ignored.
+    """
     envelope = _integer(1, 1) + _integer(5, int(time.time() * 1000)) + _bytes(8, content)
+    if legacy_source_service_id is not None:
+        envelope += _bytes(11, legacy_source_service_id)
     if source_service_id is not None:
-        envelope += _bytes(11, source_service_id)
+        if isinstance(source_service_id, str):
+            source_service_id = uuid.UUID(source_service_id).bytes
+        envelope += _bytes(19, source_service_id)
     if destination_service_id is not None:
         envelope += _bytes(13, destination_service_id)
     if urgent is not None:

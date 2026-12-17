@@ -346,7 +346,7 @@ impl SignalWebSocket {
             return Ok(());
         }
         let request = match pairing_transport::bridge_request(
-            envelope.source_service_id.as_deref(),
+            envelope.source_service_id_binary.as_deref(),
             envelope.content.as_deref().unwrap_or_default(),
             &self.original.uuid,
         ) {

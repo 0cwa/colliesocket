@@ -691,6 +691,8 @@ class SignalHarness(Harness):
                 for envelope in [
                     signal_envelope(content=frame, source_service_id=OTHER_ACCOUNT),
                     signal_envelope(content=frame),
+                    signal_envelope(content=frame, source_service_id=b"\x01" + uuid.UUID(ACCOUNT).bytes),
+                    signal_envelope(content=frame, legacy_source_service_id=ACCOUNT),
                     signal_envelope(content=PAIR_FRAME_PREFIX + compact({**request, "intent": "pair_bridge"}),
                                     source_service_id=ACCOUNT),
                     signal_envelope(content=PAIR_FRAME_PREFIX + b" " * 11265, source_service_id=ACCOUNT),
@@ -699,8 +701,9 @@ class SignalHarness(Harness):
                     self.require_suppressed(signal, envelope)
                 require(self.cli("pairing", "status", session, config=self.worker_config)["state"] == "active",
                         "a rejected pairing frame changed the session")
-                self.mark("the bridge ignores pairing frames from another sender or sealed sender, pair_bridge requests, oversize and unknown versions, without a wake")
+                self.mark("the bridge ignores pairing frames from another sender, sealed sender, the account's PNI or only the retired string source, pair_bridge requests, oversize and unknown versions, without a wake")
 
+                # Binary field 19 only, as current Signal-Server sends it.
                 signal.wait_ack(signal.send_envelope(signal_envelope(content=frame, source_service_id=ACCOUNT)))
                 require(listener.event("result") == {"event": "result", "ok": True, "session_id": session,
                                                      "intent": "add_receiver", "state": "consumed"},

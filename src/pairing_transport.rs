@@ -29,17 +29,36 @@ pub(crate) fn is_frame(content: &[u8]) -> bool {
     content.starts_with(FRAME_MAGIC)
 }
 
+/// The text form of a binary ACI (16 bytes). A PNI (`0x01` and 16 bytes) or
+/// any other length has none.
+fn aci_text(binary: &[u8]) -> Option<String> {
+    let bytes: &[u8; 16] = binary.try_into().ok()?;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
 /// Check the sender, size and framing of a bridge frame before any parsing and
-/// return the exact sealed request bytes. `source` is the envelope's
-/// `sourceServiceId`, which Signal's server sets from the sender's credentials
-/// (it is absent for sealed-sender envelopes). The pairing/v1 transcript is
-/// still what authenticates the request.
+/// return the exact sealed request bytes. `source` is the envelope's binary
+/// `source_service_id` (field 19), which Signal's server sets from the
+/// sender's credentials; it is absent for sealed-sender envelopes. The retired
+/// string field 11 is never consulted. The pairing/v1 transcript is still what
+/// authenticates the request.
 pub(crate) fn bridge_request<'a>(
-    source: Option<&str>,
+    source: Option<&[u8]>,
     content: &'a [u8],
     account: &str,
 ) -> Result<&'a [u8], &'static str> {
-    if !source.is_some_and(|source| source.eq_ignore_ascii_case(account)) {
+    if !source
+        .and_then(aci_text)
+        .is_some_and(|source| source.eq_ignore_ascii_case(account))
+    {
         return Err("invalid_sender");
     }
     if content.len() > MAX_FRAME_BYTES {
@@ -295,6 +314,11 @@ mod tests {
     use super::*;
 
     const ACCOUNT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    /// `ACCOUNT` as Signal-Server's binary ACI.
+    const ACI: [u8; 16] = [
+        0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x4a, 0xaa, 0x8a, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+        0xaa,
+    ];
 
     fn frame(body: &[u8]) -> Vec<u8> {
         [FRAME_PREFIX.as_slice(), body].concat()
@@ -317,18 +341,26 @@ mod tests {
     fn only_the_accounts_own_aci_may_send_a_frame() {
         let content = frame(b"{\"sealed\":true}");
         assert_eq!(
-            bridge_request(Some(ACCOUNT), &content, ACCOUNT),
+            bridge_request(Some(&ACI), &content, ACCOUNT),
             Ok(b"{\"sealed\":true}".as_slice())
         );
         assert_eq!(
-            bridge_request(Some(&ACCOUNT.to_uppercase()), &content, ACCOUNT),
+            bridge_request(Some(&ACI), &content, &ACCOUNT.to_uppercase()),
             Ok(b"{\"sealed\":true}".as_slice())
         );
+        let mut other = ACI;
+        other[0] = 0xbb;
+        let pni = [[1].as_slice(), &ACI].concat();
+        let prefixed_aci = [[0].as_slice(), &ACI].concat();
         for source in [
             None,
-            Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
-            Some("PNI:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
-            Some(""),
+            Some(other.as_slice()),
+            Some(&pni),
+            Some(&prefixed_aci),
+            Some(&ACI[..15]),
+            // The retired string form is not a binary service ID.
+            Some(ACCOUNT.as_bytes()),
+            Some(b"".as_slice()),
         ] {
             assert_eq!(
                 bridge_request(source, &content, ACCOUNT),
@@ -341,10 +373,10 @@ mod tests {
     fn frames_are_bounded_and_versioned_before_parsing() {
         let largest = frame(&vec![b' '; MAX_REQUEST_BYTES as usize]);
         assert_eq!(largest.len(), MAX_FRAME_BYTES);
-        assert!(bridge_request(Some(ACCOUNT), &largest, ACCOUNT).is_ok());
+        assert!(bridge_request(Some(&ACI), &largest, ACCOUNT).is_ok());
         let oversize = frame(&vec![b' '; MAX_REQUEST_BYTES as usize + 1]);
         assert_eq!(
-            bridge_request(Some(ACCOUNT), &oversize, ACCOUNT),
+            bridge_request(Some(&ACI), &oversize, ACCOUNT),
             Err("input_too_large")
         );
         for unsupported in [
@@ -353,12 +385,12 @@ mod tests {
             b"COLLIESOCKET-PAIR",
         ] {
             assert_eq!(
-                bridge_request(Some(ACCOUNT), unsupported, ACCOUNT),
+                bridge_request(Some(&ACI), unsupported, ACCOUNT),
                 Err("unsupported_version")
             );
         }
         assert_eq!(
-            bridge_request(Some(ACCOUNT), &frame(b"{\"x\":\"\xff\"}"), ACCOUNT),
+            bridge_request(Some(&ACI), &frame(b"{\"x\":\"\xff\"}"), ACCOUNT),
             Err("invalid_request")
         );
     }

@@ -205,8 +205,8 @@ seconds. It never logs addresses, frames or request bytes.
    Signal message to its own account ACI, addressed to device
    `bridge_device_id`, whose content is the [bridge frame](#bridge-frame). It
    uses the same delivery path as `ControlFrameV4` and must not use sealed
-   sender: Signal sets the envelope's `sourceServiceId` from the sender's
-   credentials, and the bridge requires it.
+   sender: Signal sets the envelope's binary `source_service_id` from the
+   sender's credentials, and the bridge requires it.
 4. The running bridge imports the receiver, queues its confirmation push and
    only then acknowledges the Signal message.
 5. The listener sees the session become `consumed` and prints `result`.
@@ -258,8 +258,10 @@ pairing frame and never as an urgent message. It accepts a frame only when
 all of these hold, checked in this order before any JSON parsing:
 
 1. Its Signal connection is in encrypted mode and its account is allowed.
-2. The envelope's `sourceServiceId` equals the account's ACI (ASCII
-   case-insensitive). A missing source (sealed sender) or a PNI is refused.
+2. The envelope's binary `source_service_id` (field 19 of Signal-Server's
+   `Envelope`) is 16 bytes equal to the account's ACI. A missing source
+   (sealed sender), a PNI (`0x01` and 16 bytes), any other length, or only the
+   retired string field 11 is refused.
 3. The frame is at most 11,283 bytes and starts with the exact 19-byte prefix
    (other versions are refused).
 4. The request is valid UTF-8.

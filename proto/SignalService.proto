@@ -37,7 +37,10 @@ message Envelope {
   optional string updatedPni           = 15; // MOLLY: Used by linked device if primary device changes phone number
   optional bool   story                = 16;
   optional bytes  reportingToken       = 17;
-  // NEXT ID: 18
+  // COLLIESOCKET: Signal-Server's current Envelope sends the source as a
+  // binary service ID (16-byte ACI, or 0x01 + 16-byte PNI) and reserves 11.
+  optional bytes  sourceServiceIdBinary = 19;
+  // NEXT ID: 20
 }
 
 message Content {
