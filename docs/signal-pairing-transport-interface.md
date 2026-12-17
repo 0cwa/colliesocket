@@ -13,7 +13,10 @@ observe needs a new interface version and a migration note here.
 ## Command
 
 Run it as the CollieSocket service account with the service's configuration,
-like the other `pairing` commands.
+like the other `pairing` commands. Do not pass an endpoint-policy override such
+as `MOLLY_ALLOWED_ENDPOINTS=["*"]` to `listen-signal`: this process itself
+submits the `pair_bridge` request, so the override would bypass the service's
+endpoint policy.
 
 ```sh
 mollysocket -c CONFIG pairing listen-signal --host-label LABEL \
@@ -88,6 +91,9 @@ sealed request. A session uses at most 32 addresses.
 
 An `add_receiver` run prints one `offer` event.
 
+Recommendation: a host that has no `offer` after 20 seconds (Collie Pack's
+value) should cancel the run and offer Paste.
+
 ### `rejected`
 
 ```json
@@ -150,7 +156,10 @@ Failure:
 | 0 | The last line is a `result` with `"ok":true`. |
 | 1 | The last line is a `result` with `"ok":false`. |
 | 1 without a `result` line | Configuration failure before the run started. Standard error may carry a fixed code such as `invalid_configuration`. |
-| 2 | Invalid arguments. A usage message is on standard error. |
+| 2 | Invalid arguments. A usage message is on standard error and there is no `result` line. |
+
+A binary without `listen-signal` also exits 2 with no `result` line. Hosts
+should treat that as `signal_unavailable` and offer Paste.
 
 If the process ends any other way (killed, crashed), treat it as
 `state_unavailable` and run `pairing cancel SESSION_ID` for the last
@@ -296,8 +305,10 @@ offer rules.
 The offer's `intent` must be `pair_bridge` in the first form and
 `add_receiver` in the second; a phone rejects any other combination.
 CollieSocket never adds `submit_url`. Pack may add an HTTPS `submit_url`
-member, with its transport-1 meaning, after `collie_pairing_transport` when it
-also runs its own HTTPS fallback; phones accept it as optional.
+member to the `pair_bridge` form only, after `collie_pairing_transport`, when
+it also runs its own HTTPS fallback. It is optional; a phone rejects it on
+`add_receiver`. When it is present, the phone discloses that origin in its
+consent dialog and uses it only as a fallback after a Signal failure.
 
 ## Bridge frame
 

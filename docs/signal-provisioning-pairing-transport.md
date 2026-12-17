@@ -39,7 +39,7 @@ The cryptographic [pairing/v1](../contracts/pairing/v1/README.md) contract (`Off
      "offer": { "...exact pairing/v1 Offer..." }
    }
    ```
-   - No `submit_url` is needed (optional `submit_url` may still be omitted; if a Pack HTTPS tunnel is active, `submit_url` can optionally be included as a secondary fast path).
+   - No `submit_url` is needed (optional `submit_url` may still be omitted; if a Pack HTTPS tunnel is active, `submit_url` can optionally be included, used only as a fallback after a Signal failure).
 3. **Phone scans, consents, and seals:**
    - Collie IM validates `offer` with the unchanged `PairingV1.parseOffer` parser.
    - After explicit user approval, Collie IM registers the selected UnifiedPush distributor with `offer.vapid_public_key`, provisions the push-only linked device (`device_id` + `password`), and seals the v3 enrollment with `PairingV1.seal(...)`.
