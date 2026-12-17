@@ -11,6 +11,7 @@ mod control;
 mod db;
 mod enrollment;
 mod pairing;
+mod pairing_transport;
 mod push;
 mod push_store;
 mod qrcode;

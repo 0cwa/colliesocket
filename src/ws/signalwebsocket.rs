@@ -24,7 +24,7 @@ use super::{
 use crate::{
     config, control,
     db::Connection,
-    push,
+    enrollment, pairing, pairing_transport, push,
     push_store::{PushStore, StoreError},
     utils::post_allowed,
 };
@@ -227,11 +227,17 @@ impl SignalWebSocket {
             }),
             Some(body) => Envelope::decode(body).ok(),
         };
-        let is_control = envelope
+        let content = envelope
             .as_ref()
-            .and_then(|envelope| envelope.content.as_deref())
-            .is_some_and(control::is_candidate);
-        if is_control {
+            .and_then(|envelope| envelope.content.as_deref());
+        let is_pairing = content.is_some_and(pairing_transport::is_frame);
+        let is_control = is_pairing || content.is_some_and(control::is_candidate);
+        if is_pairing {
+            // Like control frames, recognized pairing frames never wake the
+            // phone, and an accepted enrollment is durable before the ACK.
+            self.apply_pairing(envelope.as_ref().expect("recognized_pairing_envelope"))
+                .await?;
+        } else if is_control {
             // Source, type and urgent are untrusted. Recognize the marker even
             // for malformed/forged frames, so they never become urgent wakes.
             self.apply_control(
@@ -326,6 +332,49 @@ impl SignalWebSocket {
             // Replays, obsolete sockets and rejected policy/schema changes
             // cannot mutate state or wake the phone; discard them with an ACK.
             Err(_) => Ok(()),
+        }
+    }
+
+    /// A sealed `add_receiver` request sent by a device of this account to
+    /// this bridge. Only sessions bound to this account and bridge generation
+    /// are eligible; `pair_bridge` requests are refused before any lookup.
+    async fn apply_pairing(&self, envelope: &Envelope) -> Result<()> {
+        let Some(generation) = self.private_generation.as_deref() else {
+            return Ok(());
+        };
+        if !self.encrypted_mode || !config::is_uuid_valid(&self.original.uuid) {
+            return Ok(());
+        }
+        let request = match pairing_transport::bridge_request(
+            envelope.source_service_id.as_deref(),
+            envelope.content.as_deref().unwrap_or_default(),
+            &self.original.uuid,
+        ) {
+            Ok(request) => request,
+            Err(code) => {
+                log::debug!("pairing_frame_rejected {code}");
+                return Ok(());
+            }
+        };
+        let channel = pairing::Channel::SignalBridge {
+            account: &self.original.uuid,
+            generation,
+        };
+        match pairing::submit_via(request, channel).await {
+            Ok(_) => {
+                log::info!("pairing_frame_accepted");
+                Ok(())
+            }
+            // Leave the frame unacknowledged so Signal redelivers it; the
+            // session's deadline bounds how long a retry can still succeed.
+            Err(enrollment::Error(code @ ("state_unavailable" | "queue_full"))) => {
+                log::warn!("pairing_frame_deferred {code}");
+                Err(eyre!("pairing_state_unavailable"))
+            }
+            Err(enrollment::Error(code)) => {
+                log::warn!("pairing_frame_rejected {code}");
+                Ok(())
+            }
         }
     }
 
