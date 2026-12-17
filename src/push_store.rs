@@ -6225,19 +6225,30 @@ mod tests {
             Err(StoreError::SubscriptionMissing)
         );
         store.enroll(&legacy, setup_at).unwrap();
-        store
-            .create_pairing(
-                &session,
-                setup_at,
-                setup_at + 300,
-                "{}",
-                &[9; 32],
-                Some(account),
-            )
-            .unwrap();
+        assert_eq!(
+            store
+                .create_pairing(
+                    &session,
+                    setup_at,
+                    setup_at + 300,
+                    "{}",
+                    &[9; 32],
+                    Some(account),
+                )
+                .unwrap(),
+            Some(legacy.device_id)
+        );
+        assert_eq!(
+            store
+                .receiver_pairing_target(&session)
+                .unwrap()
+                .map(|(target, _)| target),
+            Some(account.clone())
+        );
         store
             .enroll_receiver_pairing(&session, &receiver, Ok)
             .unwrap();
+        assert_eq!(store.receiver_pairing_target(&session).unwrap(), None);
         let bridge = store
             .private_generation_for_connection(&co)
             .unwrap()
