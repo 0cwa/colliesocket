@@ -49,9 +49,15 @@ From the same checkout, install the two service units and reload systemd:
 
 For a fresh systemd install, the bundled units use `/var/lib/mollysocket/ms.db`. The main service creates the state directory owned by `mollysocket` with mode `0700`. The setup unit writes the absolute database path only when there is no existing `conf.toml`.
 
-If reusing a config or starting the binary manually, check the effective database path before starting. Set an absolute `db` path at the top level of `conf.toml`; a `MOLLY_DB` environment setting takes precedence. Without either setting, `./mollysocket.db` is relative to the process's working directory. Running from a root-owned `/etc/mollysocket` with that default will fail with `unsafe_file`.
+If reusing a config or starting the binary manually, check the effective database path before starting. Set an absolute `db` path at the top level of `conf.toml`; a `MOLLY_DB` environment setting takes precedence.
 
-CollieSocket requires the database's immediate parent to be owned by the account running the server and have mode `0700`. An existing database and any `-wal`, `-shm` or `-journal` sidecars must be regular files with one hard link, the same owner, and mode `0600`. Keep `/etc/mollysocket` for configuration; do not make it the database directory.
+Without either setting, the database is `mollysocket.db` in the directory named by `STATE_DIRECTORY`. systemd sets that variable for the bundled server unit, so the service uses `/var/lib/mollysocket/mollysocket.db`. Where the variable is unset, as in a normal shell, the path is `./mollysocket.db`. Set an absolute `db` path so that commands you run yourself open the same database as the service.
+
+A `db` or `MOLLY_DB` value is used as written. A relative one starts at the process's working directory, which is `/` for the bundled server unit, not at the directory holding `conf.toml`. Starting the binary yourself from `/etc/mollysocket` with a relative path fails with `unsafe_file`.
+
+If a unit override sets `WorkingDirectory=` and neither `db` nor `MOLLY_DB` is set, the service has been using `mollysocket.db` in that directory. Before upgrading, set `db` to that file's absolute path, or the service starts with a new, empty database.
+
+CollieSocket requires the database's immediate parent to be owned by the account running the server and have mode `0700`. An existing database and any `-wal`, `-shm` or `-journal` sidecars must be regular files with one hard link, the same owner, and mode `0600`. Keep `/etc/mollysocket` for configuration; do not make it the database directory. To clear `unsafe_file`, fix the database path rather than the mode of `/etc/mollysocket`; systemd logs a warning if that mode is not `0755`.
 
 For a **fresh manual install only**, create the dedicated state directory before starting the binary:
 
