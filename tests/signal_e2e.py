@@ -653,8 +653,9 @@ class SignalHarness(Harness):
             self.cli("pairing", "cancel", session, config=config)
             self.mark("a cancellation blocked by the SQLite writer lock ends with state_unavailable; the session stays active")
 
-            # A cancellation after another path consumed the session reports that instead.
-            listener = Listener(self, config)
+            # A cancellation after another path consumed the session reports that instead,
+            # at once and not as an expiry, even when the session would expire shortly after.
+            listener = Listener(self, config, "--ttl-seconds", "4")
             try:
                 offer = json.loads(listener.event("offer")["offer_json"])
                 session = offer["session_id"]
@@ -662,15 +663,18 @@ class SignalHarness(Harness):
                 request, _ = seal(offer, {**enrollment, "request_id": str(uuid.uuid4()),
                                           "import_seq": enrollment["import_seq"] + 1})
                 self.cli("pairing", "submit", "--stdin", config=config, data=compact(request))
+                require(time.time() < offer["expires_at"], "the pasted request was not accepted before expiry")
                 listener.cancel()
+                cancelled = time.monotonic()
                 require(listener.event("result") == {"event": "result", "ok": False, "error": "session_consumed",
                                                      "session_id": session},
                         "a cancellation after consumption was not reported as session_consumed")
+                require(time.monotonic() - cancelled < 2, "a cancellation after consumption waited for expiry")
                 listener.finish(1)
             finally:
                 listener.close()
             require(state(config, session) == "consumed", "a late cancellation changed a consumed session")
-            self.mark("a cancellation after a pasted request consumed the session ends with session_consumed")
+            self.mark("a cancellation after a pasted request consumed a short session ends at once with session_consumed")
         markers = [enrollment["password"], enrollment["control_key"], "SYNTHETIC-PROVISIONING-ENDPOINT"]
         require(all(marker.encode() not in output for marker in markers for output in self.outputs),
                 "provisioning pairing output exposed an enrollment secret")

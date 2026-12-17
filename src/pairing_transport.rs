@@ -3,7 +3,10 @@
 //! Only the outer transport lives here; every request still goes through
 //! [`pairing::submit_via`]. The Pack-facing interface is pinned in
 //! `docs/signal-pairing-transport-interface.md`.
-use std::future::Future;
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+};
 
 use serde_json::{json, Value};
 use tokio::time::{self, Duration, Instant};
@@ -223,15 +226,25 @@ async fn listen_provisioning(
     emit(provisioning_offer(&offer, &exact, socket.address()));
 
     let session_id = id.as_str();
+    // Whether this listener has a request in `submit_via`, and the sealed
+    // response once it commits one, so a consumed session can be attributed.
+    let submitting = &Cell::new(false);
+    let committed: &RefCell<Option<Value>> = &RefCell::new(None);
     let drive = provisioning::drive(
         &url,
         &connector,
         socket,
         deadline_for(offer.expires_at()),
         |body| async move {
-            pairing::submit_via(&body, Channel::SignalProvisioning { session_id })
+            submitting.set(true);
+            let result = pairing::submit_via(&body, Channel::SignalProvisioning { session_id })
                 .await
-                .map_err(|error| error.0)
+                .map_err(|error| error.0);
+            if let Ok(response) = &result {
+                *committed.borrow_mut() = Some(response.clone());
+            }
+            submitting.set(false);
+            result
         },
         |event| match event {
             provisioning::Event::Address(address) => {
@@ -252,12 +265,31 @@ async fn listen_provisioning(
         state = &mut watch => Err(state),
     };
     let outcome = match state {
+        // The drive's deadline is the session's expiry, but another path may
+        // have consumed the session just before it.
+        Ok(provisioning::Outcome::Failed("session_expired"))
+            if pairing::status(&id, false).is_ok_and(|status| status["state"] == "consumed") =>
+        {
+            provisioning::Outcome::Failed("session_consumed")
+        }
         Ok(outcome) => outcome,
-        // This listener may have committed it and still be acknowledging the
-        // message; let it finish so its sealed response is not lost.
-        Err("consumed") => time::timeout(Duration::from_secs(5), &mut drive)
-            .await
-            .unwrap_or(provisioning::Outcome::Failed("session_consumed")),
+        // This listener committed it, or may be committing it, and may still
+        // be acknowledging the message: let it finish so Signal gets its ACK,
+        // but never report anything other than its sealed response or
+        // `session_consumed` (the drive's own deadline may pass meanwhile).
+        Err("consumed") if submitting.get() || committed.borrow().is_some() => {
+            match time::timeout(Duration::from_secs(5), &mut drive).await {
+                Ok(provisioning::Outcome::Accepted(response)) => {
+                    provisioning::Outcome::Accepted(response)
+                }
+                _ => committed.take().map_or(
+                    provisioning::Outcome::Failed("session_consumed"),
+                    provisioning::Outcome::Accepted,
+                ),
+            }
+        }
+        // Another path (such as a pasted request) consumed it.
+        Err("consumed") => provisioning::Outcome::Failed("session_consumed"),
         Err(code) => provisioning::Outcome::Failed(code),
     };
     match outcome {
