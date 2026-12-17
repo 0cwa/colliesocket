@@ -8,7 +8,7 @@ use std::{
     collections::HashSet,
     env,
     fmt::{self, Debug},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process,
     sync::OnceLock,
 };
@@ -67,6 +67,18 @@ enum EndpointValidity {
     Private,
 }
 
+/// Database used when neither the config file nor `MOLLY_DB` sets `db`.
+/// systemd sets `STATE_DIRECTORY` for a unit with `StateDirectory=`, as a
+/// colon-separated list when the unit has several.
+fn default_db(state_directory: Option<&str>) -> String {
+    state_directory
+        .and_then(|list| list.split(':').find(|dir| Path::new(dir).is_absolute()))
+        .map_or_else(
+            || String::from("./mollysocket.db"),
+            |dir| format!("{dir}/mollysocket.db"),
+        )
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -85,7 +97,7 @@ impl Default for Config {
             allowed_endpoints: vec![String::from("*")],
             required_endpoint_queries: Vec::new(),
             allowed_uuids: vec![String::from("*")],
-            db: String::from("./mollysocket.db"),
+            db: default_db(env::var("STATE_DIRECTORY").ok().as_deref()),
             legacy_wake_until: 0,
             push_only: false,
             ready_port: 8021,
@@ -684,6 +696,23 @@ mod tests {
             allowed_endpoints,
             allowed_uuids,
             ..Config::default()
+        }
+    }
+
+    #[test]
+    fn default_db_uses_the_first_absolute_state_directory() {
+        for (state, expected) in [
+            (None, "./mollysocket.db"),
+            (Some(""), "./mollysocket.db"),
+            (Some("relative"), "./mollysocket.db"),
+            (Some("/var/lib/one"), "/var/lib/one/mollysocket.db"),
+            (
+                Some("/var/lib/one:/var/lib/two"),
+                "/var/lib/one/mollysocket.db",
+            ),
+            (Some(":/var/lib/two"), "/var/lib/two/mollysocket.db"),
+        ] {
+            assert_eq!(default_db(state), expected, "{state:?}");
         }
     }
 

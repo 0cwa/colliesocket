@@ -168,7 +168,7 @@ class Harness:
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("MOLLY_", "ROCKET_")) and key != "RUST_LOG"
+            if not key.startswith(("MOLLY_", "ROCKET_")) and key not in ("RUST_LOG", "STATE_DIRECTORY")
         }
         # Long dependency selectors used to override later base-module Off
         # rules. Exercise real HTTP/worker paths with that configuration too.
@@ -209,18 +209,19 @@ class Harness:
             "legacy_wake_until": 0,
         }
         values.update(overrides)
+        values = {key: value for key, value in values.items() if value is not None}
         self.config_serial += 1
         path = self.directory / f"config-{self.config_serial}.toml"
         return private_file(
             path, "".join(f"{key} = {json.dumps(value)}\n" for key, value in values.items()).encode()
         )
 
-    def cli(self, *arguments, config=None, data=None, error=None, plain_error=None, raw=False):
+    def cli(self, *arguments, config=None, data=None, error=None, plain_error=None, raw=False, cwd=None, env=None):
         command = [str(self.binary), "--config", str(config or self.config), *arguments]
         try:
             result = subprocess.run(
                 command, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=self.directory, env=self.env, timeout=15, check=False,
+                cwd=cwd or self.directory, env={**self.env, **(env or {})}, timeout=15, check=False,
             )
         except subprocess.TimeoutExpired as failure:
             raise CheckFailure(f"{self.stage}: CLI exceeded 15-second test bound") from failure
@@ -532,6 +533,68 @@ class Harness:
         require(alternate.read_bytes() == original, "writable SQLite opened an unchecked URI target")
         self.mark("both writable SQLite opens use the protected literal filename and leave the URI target untouched")
 
+
+    def default_database_path(self):
+        self.stage = "default database path without a state directory"
+        unit = (ROOT / "mollysocket.service").read_text().splitlines()
+        for line in ["StateDirectory=mollysocket", "StateDirectoryMode=0700"]:
+            require(line in unit, "server unit does not declare its private state directory")
+        require(not any(line.startswith("WorkingDirectory=") for line in unit),
+                "server unit changes how explicit relative database paths resolve")
+
+        def directory(name, mode=0o700):
+            path = self.directory / name
+            path.mkdir()
+            path.chmod(mode)
+            return path
+
+        def migrate(database, **options):
+            require(self.cli("migrate", **options) == {"schema_version": 7}, f"{self.stage}: migration failed")
+            require(stat.S_IMODE(database.stat().st_mode) == 0o600, f"{self.stage}: database is not 0600")
+
+        omitted = self.make_config(db=None)
+        shared = directory("shared-config", 0o755)
+        require(self.cli("server", config=omitted, cwd=shared, error="unsafe_file") == {"error": "unsafe_file"},
+                "server error JSON changed")
+        require(b"starts at the working directory" in self.outputs[-1],
+                "startup hint did not explain where a relative database path starts")
+        require(not list(shared.iterdir()), "rejected default path created state")
+        private = directory("private-working-directory")
+        migrate(private / "mollysocket.db", config=omitted, cwd=private)
+
+        self.stage = "default database path in the systemd state directory"
+        for index, cwd in enumerate([shared, Path("/")]):
+            state = directory(f"state-directory-{index}")
+            migrate(state / "mollysocket.db", config=omitted, cwd=cwd, env={"STATE_DIRECTORY": str(state)})
+        first = directory("first-state-directory")
+        second = directory("second-state-directory")
+        migrate(first / "mollysocket.db", config=omitted, cwd=shared,
+                env={"STATE_DIRECTORY": f"{first}:{second}"})
+        require(not list(second.iterdir()), "a later state directory was used")
+        self.cli("migrate", config=omitted, cwd=private, env={"STATE_DIRECTORY": str(shared)},
+                 error="unsafe_file")
+        require(not list(shared.iterdir()), "a shared state directory was accepted")
+
+        self.stage = "explicit database paths with a state directory"
+        unused = directory("unused-state-directory")
+        state_env = {"STATE_DIRECTORY": str(unused)}
+        absolute = directory("absolute-database") / "ms.db"
+        migrate(absolute, config=self.make_config(db=str(absolute)), cwd=shared, env=state_env)
+        base = directory("relative-base", 0o755)
+        for name in ["from-config", "from-environment"]:
+            (base / name).mkdir(mode=0o700)
+        migrate(base / "from-config" / "ms.db", config=self.make_config(db="from-config/ms.db"),
+                cwd=base, env=state_env)
+        migrate(base / "from-environment" / "ms.db", config=omitted, cwd=base,
+                env={**state_env, "MOLLY_DB": "from-environment/ms.db"})
+        for config, extra in [
+            (self.make_config(db="./mollysocket.db"), {}),
+            (omitted, {"MOLLY_DB": "./mollysocket.db"}),
+        ]:
+            self.cli("migrate", config=config, cwd=shared, env={**state_env, **extra}, error="unsafe_file")
+        require(not list(unused.iterdir()), "STATE_DIRECTORY overrode an explicit database path")
+        require(not list(shared.iterdir()), "rejected explicit path created state")
+        self.mark("omitted db uses STATE_DIRECTORY, else the working directory;explicit relative paths unchanged")
 
     def pairing(self):
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -1250,6 +1313,7 @@ class Harness:
     def run(self):
         self.enrollment_status()
         self.migrations()
+        self.default_database_path()
         self.pairing()
         self.protected_imports()
         self.encrypted_events_and_rotation()

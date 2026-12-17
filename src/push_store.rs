@@ -82,7 +82,7 @@ impl StoreError {
                 Some("SQLite state requires a filesystem database path; check db or MOLLY_DB.")
             }
             Self::UnsafeStatePath(Directory) => Some(
-                "SQLite state directory rejected; check db or MOLLY_DB. The database parent must be an accessible, service-owned directory with mode 0700, not a symlink.",
+                "SQLite state directory rejected; check db or MOLLY_DB. The database parent must be an accessible, service-owned directory with mode 0700, not a symlink. A relative path, including the ./mollysocket.db used when db, MOLLY_DB and STATE_DIRECTORY are all unset, starts at the working directory, not at the config file's directory.",
             ),
             Self::UnsafeStatePath(Database) => Some(
                 "SQLite database file rejected; it must be accessible and be a regular, service-owned file with mode 0600 and one hard link.",
@@ -5124,6 +5124,77 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn rejects_unsafe_state_directories_files_and_sidecars() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        use StatePathProblem::{Database, Directory, InvalidPath, Sidecar};
+        fn rejected(path: &Path, expected: StatePathProblem) {
+            match PushStore::open(path) {
+                Err(StoreError::UnsafeStatePath(problem)) => assert_eq!(problem, expected),
+                Err(other) => panic!("expected {expected:?}, received {other:?}"),
+                Ok(_) => panic!("expected {expected:?}, but the state path was accepted"),
+            }
+        }
+        let chmod = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let dir = TestDir::new();
+
+        // A new database is never created in a directory other users can enter.
+        let shared = dir.0.join("shared");
+        fs::create_dir(&shared).unwrap();
+        for mode in [0o755, 0o750, 0o770, 0o701, 0o1700] {
+            chmod(&shared, mode);
+            rejected(&shared.join("state.sqlite"), Directory);
+        }
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+
+        // Nor through a symlinked parent, even when its target is private.
+        chmod(&shared, 0o700);
+        let linked = dir.0.join("linked");
+        symlink(&shared, &linked).unwrap();
+        rejected(&linked.join("state.sqlite"), Directory);
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+
+        // A dangling symlink must not create its target.
+        let target = dir.0.join("target.sqlite");
+        let dangling = dir.0.join("dangling.sqlite");
+        symlink(&target, &dangling).unwrap();
+        rejected(&dangling, Database);
+        assert!(!target.exists());
+
+        let fifo = dir.0.join("fifo.sqlite");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        rejected(&fifo, Database);
+        rejected(&shared, Database);
+        rejected(Path::new(":memory:"), InvalidPath);
+
+        drop(dir.store());
+        let other = dir.0.join("other");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&other)
+            .unwrap();
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let sidecar = dir.0.join(format!("state.sqlite{suffix}"));
+            symlink(&other, &sidecar).unwrap();
+            rejected(&dir.path(), Sidecar);
+            fs::remove_file(&sidecar).unwrap();
+            fs::hard_link(&other, &sidecar).unwrap();
+            rejected(&dir.path(), Sidecar);
+            fs::remove_file(&sidecar).unwrap();
+            fs::rename(&other, &sidecar).unwrap();
+            chmod(&sidecar, 0o640);
+            rejected(&dir.path(), Sidecar);
+            chmod(&sidecar, 0o600);
+            fs::rename(&sidecar, &other).unwrap();
+        }
+        assert!(PushStore::open(dir.path()).is_ok());
     }
 
     #[test]
