@@ -136,11 +136,11 @@ Failure:
 | `signal_unavailable` | Signal could not be reached or kept closing, or 32 addresses were used. | None if no `offer` was printed; otherwise still active until expiry, so Paste still works. Cancel it if Paste is not offered. |
 | `signal_protocol_error` | Signal's server sent an unexpected first frame. Treat as `signal_unavailable`. | None. |
 | `bridge_unavailable` | `add_receiver`: the service is not running and ready, runs with `push_only`, or the account is not in `allowed_uuids`. | None. |
-| `cancelled` | This run was cancelled, or someone ran `pairing cancel` on the session. | Cancelled. |
+| `cancelled` | This run was cancelled, or someone ran `pairing cancel` on the session. | Cancelled. A cancellation that came too late reports the session's real state instead (see [Cancellation](#cancellation)). |
 | `session_expired` | The offer expired. | Expired. |
 | `session_consumed` | Another path used the session, for example `pairing submit` with a pasted request. If Pack submitted it, use that receipt and ignore this result. | Consumed. |
 | `invalid_session` | This listener's own session is unknown or was replaced. A delivered request for another session is a `rejected` event instead. | Unusable. |
-| other codes | A `pairing create` error, such as `invalid_offer`, `not_found` (no encrypted bridge for the account), `capacity_exceeded` or `state_unavailable`. | None. |
+| other codes | A `pairing create` error, such as `invalid_offer`, `not_found` (no encrypted bridge for the account), `capacity_exceeded` or `state_unavailable`. | None, except `state_unavailable` with a `session_id`: the session may still be active, so run `pairing cancel SESSION_ID`. |
 
 ## Exit codes
 
@@ -160,6 +160,15 @@ announced session.
 The listener cancels the session (the same as `pairing cancel`) and prints
 `result` with `cancelled` when it receives SIGTERM, SIGINT or SIGHUP, or,
 with `--cancel-on-stdin-close`, when standard input reaches end of file.
+
+The result reports what the cancellation actually did. If the session had
+already left `active` when the request arrived, the result is the one the
+listener would have printed for that state: a success `result` when the
+request was imported first (for `pair_bridge`, with its `response`, or
+`session_consumed` if another path consumed it), `session_expired`, or
+`cancelled` if another process cancelled it. If the cancellation could not
+be stored, the result is `state_unavailable` and the session may still be
+active: run `pairing cancel SESSION_ID` again.
 
 Pack should start it with standard input piped and keep the write end open
 for the whole session, then close it to cancel. If Pack exits or crashes, the
@@ -304,7 +313,11 @@ redelivers it; the session's expiry bounds those retries.
   `src/cli/pairing.rs` cover the arguments.
 - `tests/signal_e2e.py` (with a `test-signal` build) runs the real binary
   against fake Signal TLS servers: a phone-sealed `pair_bridge` request relayed
-  through the provisioning socket into pairing/v1, rotation, rejections,
-  cancellation and an unreachable Signal; and an `add_receiver` frame through
-  the running bridge, with sender, intent, size and version rejections and the
+  through the provisioning socket into pairing/v1, rotation, rejections
+  (including a request for another session), cancellation (including one
+  blocked by the SQLite writer lock and one after a pasted request consumed
+  the session) and an unreachable Signal; and an `add_receiver` frame through
+  the running bridge, sent with only the binary `source_service_id` as
+  current Signal servers send it, with sender (another ACI, sealed sender,
+  PNI, retired string field), intent, size and version rejections and the
   confirmation push.

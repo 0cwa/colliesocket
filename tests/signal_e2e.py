@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -630,6 +631,46 @@ class SignalHarness(Harness):
                 listener.close()
             require(state(config, session) == "cancelled", "cancelled listener left its session open")
             self.mark("closing stdin cancels the session and ends with error cancelled")
+
+            # A cancellation that cannot take the writer lock must not claim the session ended.
+            listener = Listener(self, config)
+            try:
+                session = listener.event("offer")["session_id"]
+                lock = sqlite3.connect(database, timeout=0, isolation_level=None)
+                try:
+                    lock.execute("BEGIN IMMEDIATE")
+                    listener.cancel()
+                    result = listener.event("result", timeout=90)
+                finally:
+                    lock.execute("ROLLBACK")
+                    lock.close()
+                require(result == {"event": "result", "ok": False, "error": "state_unavailable",
+                                   "session_id": session}, "an unstored cancellation was reported as cancelled")
+                listener.finish(1)
+            finally:
+                listener.close()
+            require(state(config, session) == "active", "an unstored cancellation changed the session")
+            self.cli("pairing", "cancel", session, config=config)
+            self.mark("a cancellation blocked by the SQLite writer lock ends with state_unavailable; the session stays active")
+
+            # A cancellation after another path consumed the session reports that instead.
+            listener = Listener(self, config)
+            try:
+                offer = json.loads(listener.event("offer")["offer_json"])
+                session = offer["session_id"]
+                # A reaffirmation of the enrollment imported above.
+                request, _ = seal(offer, {**enrollment, "request_id": str(uuid.uuid4()),
+                                          "import_seq": enrollment["import_seq"] + 1})
+                self.cli("pairing", "submit", "--stdin", config=config, data=compact(request))
+                listener.cancel()
+                require(listener.event("result") == {"event": "result", "ok": False, "error": "session_consumed",
+                                                     "session_id": session},
+                        "a cancellation after consumption was not reported as session_consumed")
+                listener.finish(1)
+            finally:
+                listener.close()
+            require(state(config, session) == "consumed", "a late cancellation changed a consumed session")
+            self.mark("a cancellation after a pasted request consumed the session ends with session_consumed")
         markers = [enrollment["password"], enrollment["control_key"], "SYNTHETIC-PROVISIONING-ENDPOINT"]
         require(all(marker.encode() not in output for marker in markers for output in self.outputs),
                 "provisioning pairing output exposed an enrollment secret")

@@ -150,9 +150,29 @@ async fn watch_session(id: &str, expires_at: i64) -> &'static str {
     }
 }
 
+/// Cancel the session (as `pairing cancel` does), then report the state it is
+/// really in: an import may have committed first, or the writer lock may have
+/// been unavailable. `consumed` and `cancelled` mean what `watch_session` says;
+/// `state_unavailable` means the session may still be active.
+fn cancel_session(id: &str) -> &'static str {
+    if pairing::status(id, true).is_ok() {
+        return "cancelled";
+    }
+    match pairing::status(id, false) {
+        Ok(status) => match status["state"].as_str() {
+            Some("consumed") => "consumed",
+            Some("expired") => "session_expired",
+            Some("cancelled") => "cancelled",
+            _ => "state_unavailable",
+        },
+        Err(error) => error.0,
+    }
+}
+
 /// Run one session. `emit` receives every `offer` and `rejected` event; the
 /// returned value is the final `result` event. `cancel` resolving cancels the
-/// session (when one exists) and ends with error `cancelled`.
+/// session (when one exists) and ends with error `cancelled`, unless the
+/// session had already left `active`; then the result reports that state.
 pub(crate) async fn listen(
     options: Listen<'_>,
     emit: &mut dyn FnMut(Value),
@@ -225,20 +245,20 @@ async fn listen_provisioning(
     tokio::pin!(drive);
     let watch = watch_session(&id, offer.expires_at());
     tokio::pin!(watch);
-    let outcome = tokio::select! {
+    let state = tokio::select! {
         biased;
-        outcome = &mut drive => outcome,
-        _ = &mut cancel => {
-            let _ = pairing::status(&id, true);
-            return failed(Some(&id), "cancelled");
-        }
-        state = &mut watch => match state {
-            // This listener may be committing it right now; let it finish.
-            "consumed" => time::timeout(Duration::from_secs(5), &mut drive)
-                .await
-                .unwrap_or(provisioning::Outcome::Failed("session_consumed")),
-            code => provisioning::Outcome::Failed(code),
-        },
+        outcome = &mut drive => Ok(outcome),
+        _ = &mut cancel => Err(cancel_session(&id)),
+        state = &mut watch => Err(state),
+    };
+    let outcome = match state {
+        Ok(outcome) => outcome,
+        // This listener may have committed it and still be acknowledging the
+        // message; let it finish so its sealed response is not lost.
+        Err("consumed") => time::timeout(Duration::from_secs(5), &mut drive)
+            .await
+            .unwrap_or(provisioning::Outcome::Failed("session_consumed")),
+        Err(code) => provisioning::Outcome::Failed(code),
     };
     match outcome {
         provisioning::Outcome::Accepted(response) => json!({
@@ -294,18 +314,16 @@ async fn listen_bridge(
         "bridge_device_id": device,
         "qr_payload": bridge_payload(device, &exact),
     }));
-    tokio::select! {
-        _ = &mut cancel => {
-            let _ = pairing::status(&id, true);
-            failed(Some(&id), "cancelled")
-        }
-        state = watch_session(&id, offer.expires_at()) => match state {
-            "consumed" => json!({
-                "event": "result", "ok": true, "session_id": id,
-                "intent": "add_receiver", "state": "consumed"
-            }),
-            code => failed(Some(&id), code),
-        },
+    let state = tokio::select! {
+        _ = &mut cancel => cancel_session(&id),
+        state = watch_session(&id, offer.expires_at()) => state,
+    };
+    match state {
+        "consumed" => json!({
+            "event": "result", "ok": true, "session_id": id,
+            "intent": "add_receiver", "state": "consumed"
+        }),
+        code => failed(Some(&id), code),
     }
 }
 
