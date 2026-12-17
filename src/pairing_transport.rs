@@ -3,10 +3,7 @@
 //! Only the outer transport lives here; every request still goes through
 //! [`pairing::submit_via`]. The Pack-facing interface is pinned in
 //! `docs/signal-pairing-transport-interface.md`.
-use std::{
-    cell::{Cell, RefCell},
-    future::Future,
-};
+use std::{cell::RefCell, future::Future};
 
 use serde_json::{json, Value};
 use tokio::time::{self, Duration, Instant};
@@ -226,9 +223,10 @@ async fn listen_provisioning(
     emit(provisioning_offer(&offer, &exact, socket.address()));
 
     let session_id = id.as_str();
-    // Whether this listener has a request in `submit_via`, and the sealed
-    // response once it commits one, so a consumed session can be attributed.
-    let submitting = &Cell::new(false);
+    // The sealed response once this listener commits a request, so a consumed
+    // session can be attributed. `submit_via` commits synchronously right
+    // before it returns (its only `.await` comes earlier), and this is set in
+    // the same poll: while it is `None`, this listener has committed nothing.
     let committed: &RefCell<Option<Value>> = &RefCell::new(None);
     let drive = provisioning::drive(
         &url,
@@ -236,14 +234,12 @@ async fn listen_provisioning(
         socket,
         deadline_for(offer.expires_at()),
         |body| async move {
-            submitting.set(true);
             let result = pairing::submit_via(&body, Channel::SignalProvisioning { session_id })
                 .await
                 .map_err(|error| error.0);
             if let Ok(response) = &result {
                 *committed.borrow_mut() = Some(response.clone());
             }
-            submitting.set(false);
             result
         },
         |event| match event {
@@ -261,23 +257,32 @@ async fn listen_provisioning(
     let state = tokio::select! {
         biased;
         outcome = &mut drive => Ok(outcome),
-        _ = &mut cancel => Err(cancel_session(&id)),
+        // Once this listener has committed, there is nothing left to cancel.
+        _ = &mut cancel => Err(if committed.borrow().is_some() {
+            "consumed"
+        } else {
+            cancel_session(&id)
+        }),
         state = &mut watch => Err(state),
     };
     let outcome = match state {
         // The drive's deadline is the session's expiry, but another path may
-        // have consumed the session just before it.
-        Ok(provisioning::Outcome::Failed("session_expired"))
-            if pairing::status(&id, false).is_ok_and(|status| status["state"] == "consumed") =>
-        {
-            provisioning::Outcome::Failed("session_consumed")
+        // have consumed or cancelled the session just before it.
+        Ok(provisioning::Outcome::Failed("session_expired")) => {
+            match pairing::status(&id, false)
+                .as_ref()
+                .map(|status| status["state"].as_str())
+            {
+                Ok(Some("consumed")) => provisioning::Outcome::Failed("session_consumed"),
+                Ok(Some("cancelled")) => provisioning::Outcome::Failed("cancelled"),
+                _ => provisioning::Outcome::Failed("session_expired"),
+            }
         }
         Ok(outcome) => outcome,
-        // This listener committed it, or may be committing it, and may still
-        // be acknowledging the message: let it finish so Signal gets its ACK,
-        // but never report anything other than its sealed response or
-        // `session_consumed` (the drive's own deadline may pass meanwhile).
-        Err("consumed") if submitting.get() || committed.borrow().is_some() => {
+        // This listener committed it and is still acknowledging the message:
+        // let it finish so Signal gets its ACK, and report its sealed response
+        // whatever the watch or a cancellation saw meanwhile.
+        Err(_) if committed.borrow().is_some() => {
             match time::timeout(Duration::from_secs(5), &mut drive).await {
                 Ok(provisioning::Outcome::Accepted(response)) => {
                     provisioning::Outcome::Accepted(response)
