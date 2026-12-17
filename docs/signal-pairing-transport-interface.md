@@ -1,0 +1,305 @@
+# Signal pairing transport: host interface
+
+This page pins the interface that Collie Pack and the Collie IM Android app
+build against for the [Signal-native pairing transport](signal-provisioning-pairing-transport.md).
+It covers the `pairing listen-signal` command, its output, the QR payloads and
+the bridge frame. The [pairing/v1](../contracts/pairing/v1/README.md) offer,
+sealed request, response and error codes are unchanged; this interface only
+moves the sealed request bytes over Signal.
+
+Interface version: 1. A change to anything on this page that a consumer can
+observe needs a new interface version and a migration note here.
+
+## Command
+
+Run it as the CollieSocket service account with the service's configuration,
+like the other `pairing` commands.
+
+```sh
+mollysocket -c CONFIG pairing listen-signal --host-label LABEL \
+  [--intent pair_bridge|add_receiver] [--account-id ACI] \
+  [--provider-origin ORIGIN] [--ttl-seconds N] [--cancel-on-stdin-close]
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `--host-label LABEL` | Required. Same rules as `pairing create`: 1–64 ASCII letters, digits, space, `.`, `_`, `:` or `-`, starting and ending with a letter or digit. |
+| `--intent` | `pair_bridge` (default) for a primary phone, `add_receiver` for a linked device. |
+| `--account-id ACI` | Required for `add_receiver`, refused for `pair_bridge` (`invalid_offer`). The account whose bridge receives the frame. |
+| `--provider-origin ORIGIN` | As in `pairing create`. Without it, a configuration with exactly one allowed endpoint origin advertises that origin. |
+| `--ttl-seconds N` | Offer lifetime, 1–600, default 300. |
+| `--cancel-on-stdin-close` | Cancel the session when standard input reaches end of file. Recommended for Pack (see [Cancellation](#cancellation)). |
+
+There is no option to change the Signal URL. The service's `signal_env`
+selects `wss://chat.signal.org/v1/websocket/provisioning/` (Production) or
+`wss://chat.staging.signal.org/v1/websocket/provisioning/` (Staging), with
+the same pinned Signal root CA as the service's Signal connection. Only debug
+builds with the `test-signal` feature can point it at a loopback test server.
+
+## Output
+
+Standard output carries JSON objects, one per line, each ending in `\n` and
+flushed as it is written. Standard error carries only logs; never parse it.
+Pack already runs CollieSocket with `RUST_LOG=off`.
+
+A run prints, in order:
+
+1. zero or more `offer` events (always at least one unless the run fails
+   before a session exists),
+2. interleaved with zero or more `rejected` events (`pair_bridge` only),
+3. exactly one `result` event, as the last line.
+
+Consumers must ignore members they do not know and events whose `event`
+value they do not know.
+
+### `offer`
+
+For `pair_bridge`:
+
+```json
+{"event":"offer","intent":"pair_bridge","session_id":"…","expires_at":1767225600,
+ "offer_json":"{…}","signal_provisioning_uuid":"q-_9Zz0aB1cD2eF3gH4iJw==",
+ "qr_payload":"{\"collie_pairing_transport\":2,…}"}
+```
+
+For `add_receiver`:
+
+```json
+{"event":"offer","intent":"add_receiver","session_id":"…","expires_at":1767225600,
+ "offer_json":"{…}","bridge_device_id":2,
+ "qr_payload":"{\"collie_pairing_transport\":2,…}"}
+```
+
+| Member | Meaning |
+| --- | --- |
+| `session_id`, `expires_at` | The offer's session ID and expiry (Unix seconds). |
+| `offer_json` | The exact pairing/v1 offer text, byte for byte what `pairing create` prints. |
+| `signal_provisioning_uuid` | `pair_bridge` only. Signal's temporary provisioning address. Despite the name it is an opaque token, not a UUID: today 24 characters of padded base64url, such as `q-_9Zz0aB1cD2eF3gH4iJw==`. It is 1–64 characters from `A–Z a–z 0–9 - _ =`. |
+| `bridge_device_id` | `add_receiver` only. The linked-device ID (2 or more) of the account's encrypted bridge that the session is bound to. |
+| `qr_payload` | The exact text to put in the QR code. Render it as is; do not re-serialize it. |
+
+Signal closes a provisioning socket after 90 seconds, after delivering a
+message, or on error. A `pair_bridge` listener then opens a new socket and
+prints another `offer` event for the same session with a new
+`signal_provisioning_uuid` and `qr_payload`; `session_id`, `expires_at` and
+`offer_json` stay the same. Always show the latest `qr_payload`. A phone that
+scans an older QR gets HTTP 404 from Signal and falls back to sharing the
+sealed request. A session uses at most 32 addresses.
+
+An `add_receiver` run prints one `offer` event.
+
+### `rejected`
+
+```json
+{"event":"rejected","session_id":"…","error":"invalid_endpoint"}
+```
+
+`pair_bridge` only. Signal delivered a request that pairing/v1 rejected, or
+one over 11,264 bytes (`input_too_large`). The session stays active, so the
+phone can correct the problem and send again; another `offer` event with a
+new address follows. `error` is any pairing/v1 request or v3 import code
+other than the terminal codes listed under `result`. Show it to the user.
+
+### `result`
+
+Accepted `pair_bridge` request:
+
+```json
+{"event":"result","ok":true,"session_id":"…","intent":"pair_bridge",
+ "response":{"pairing_version":1,"session_id":"…","intent":"pair_bridge","nonce":"…","ciphertext":"…"}}
+```
+
+`response` is the sealed pairing/v1 response that `pairing submit` would
+print. Signal's provisioning channel is one-way, so it never reaches the
+phone; the phone completes on the encrypted v3 confirmation push.
+
+Accepted `add_receiver` request:
+
+```json
+{"event":"result","ok":true,"session_id":"…","intent":"add_receiver","state":"consumed"}
+```
+
+The bridge imported the receiver and queued its v4 confirmation push.
+
+Failure:
+
+```json
+{"event":"result","ok":false,"session_id":"…","error":"session_expired"}
+```
+
+`session_id` is present only when a session was created.
+
+| `error` | Meaning | Session afterwards |
+| --- | --- | --- |
+| `signal_unavailable` | Signal could not be reached or kept closing, or 32 addresses were used. | None if no `offer` was printed; otherwise still active until expiry, so Paste still works. Cancel it if Paste is not offered. |
+| `signal_protocol_error` | Signal's server sent an unexpected first frame. Treat as `signal_unavailable`. | None. |
+| `bridge_unavailable` | `add_receiver`: the service is not running and ready, runs with `push_only`, or the account is not in `allowed_uuids`. | None. |
+| `cancelled` | This run was cancelled, or someone ran `pairing cancel` on the session. | Cancelled. |
+| `session_expired` | The offer expired. | Expired. |
+| `session_consumed` | Another path used the session, for example `pairing submit` with a pasted request. If Pack submitted it, use that receipt and ignore this result. | Consumed. |
+| `invalid_session` | The session is unknown or was replaced. | Unusable. |
+| other codes | A `pairing create` error, such as `invalid_offer`, `not_found` (no encrypted bridge for the account), `capacity_exceeded` or `state_unavailable`. | None. |
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The last line is a `result` with `"ok":true`. |
+| 1 | The last line is a `result` with `"ok":false`. |
+| 1 without a `result` line | Configuration failure before the run started. Standard error may carry a fixed code such as `invalid_configuration`. |
+| 2 | Invalid arguments. A usage message is on standard error. |
+
+If the process ends any other way (killed, crashed), treat it as
+`state_unavailable` and run `pairing cancel SESSION_ID` for the last
+announced session.
+
+## Cancellation
+
+The listener cancels the session (the same as `pairing cancel`) and prints
+`result` with `cancelled` when it receives SIGTERM, SIGINT or SIGHUP, or,
+with `--cancel-on-stdin-close`, when standard input reaches end of file.
+
+Pack should start it with standard input piped and keep the write end open
+for the whole session, then close it to cancel. If Pack exits or crashes, the
+pipe closes and the session is cancelled.
+
+The listener also checks the session state every second, so `pairing cancel`
+from another process or an accepted `pairing submit` ends it within about one
+second.
+
+## `pair_bridge` sequence
+
+1. The listener connects to Signal's provisioning socket without credentials
+   and waits for Signal's `PUT /v1/address`, whose body is a
+   `ProvisioningAddress` protobuf (`optional string address = 1`). It
+   acknowledges it with status 200. No session exists before this point.
+2. It creates the session as `pairing create` does and prints `offer`.
+3. The phone scans the QR, validates and approves the offer, seals its v3
+   enrollment and sends an authenticated `PUT /v1/provisioning/{address}` to
+   Signal, with the address percent-encoded (`=` becomes `%3D`) and the JSON
+   body `{"body":"<standard base64 of the sealed request JSON>"}`. Signal
+   answers 204 when a listener was connected, 404 when the address is gone, 400
+   over 256 KiB and 429 when rate limited.
+4. Signal decodes the base64 and sends the raw bytes to the listener as one
+   `PUT /v1/message`. The listener refuses more than 11,264 bytes before
+   parsing, passes the exact bytes to pairing/v1 bound to this session and
+   intent, then acknowledges with status 200 (413 when too large) and closes.
+   A request for another session gets `invalid_session`, and one with intent
+   `add_receiver` gets `unsupported_intent`, before any lookup.
+5. The listener prints `result`, or `rejected` and a new `offer`.
+
+The listener answers keepalives and sends `GET /v1/keepalive` every 30
+seconds. It never logs addresses, frames or request bytes.
+
+## `add_receiver` sequence
+
+1. Before creating a session the listener checks that the bridge can receive
+   the frame: the service answers its loopback readiness probe on
+   `ready_port`, `push_only` is off, and the account is in `allowed_uuids`.
+   `pairing create` then requires an active encrypted bridge for the account
+   and binds the session to that bridge's device ID and current private
+   generation. Otherwise the run fails with `bridge_unavailable` or the
+   create error, and no session exists.
+2. It prints `offer` with `bridge_device_id`.
+3. The linked device scans the QR, seals its v4 receiver enrollment and sends a
+   Signal message to its own account ACI, addressed to device
+   `bridge_device_id`, whose content is the [bridge frame](#bridge-frame). It
+   uses the same delivery path as `ControlFrameV4` and must not use sealed
+   sender: Signal sets the envelope's `sourceServiceId` from the sender's
+   credentials, and the bridge requires it.
+4. The running bridge imports the receiver, queues its confirmation push and
+   only then acknowledges the Signal message.
+5. The listener sees the session become `consumed` and prints `result`.
+
+The bridge does not report rejected frames to the listener. It acknowledges
+them, drops them without waking the phone, and logs the fixed text
+`pairing_frame_rejected` with the code. The session stays active until it
+expires, so the listener keeps waiting.
+
+## QR payloads
+
+Both payloads are compact JSON objects with exactly these members in this
+order, and `offer` is the exact `offer_json` text. Phones must parse the
+payload as strict JSON and validate `offer` with the unchanged pairing/v1
+offer rules.
+
+`pair_bridge`:
+
+```json
+{"collie_pairing_transport":2,"signal_provisioning_uuid":"<address>","offer":<offer_json>}
+```
+
+`add_receiver`:
+
+```json
+{"collie_pairing_transport":2,"bridge_device_id":<2..2147483647>,"signal_bridge_submit":true,"offer":<offer_json>}
+```
+
+The offer's `intent` must be `pair_bridge` in the first form and
+`add_receiver` in the second; a phone rejects any other combination.
+CollieSocket never adds `submit_url`. Pack may add an HTTPS `submit_url`
+member, with its transport-1 meaning, after `collie_pairing_transport` when it
+also runs its own HTTPS fallback; phones accept it as optional.
+
+## Bridge frame
+
+| Bytes | Value |
+| --- | --- |
+| 0–16 | ASCII `COLLIESOCKET-PAIR` (hex `43 4f 4c 4c 49 45 53 4f 43 4b 45 54 2d 50 41 49 52`) |
+| 17 | `00` |
+| 18 | Frame version `01` |
+| 19… | The sealed pairing/v1 request JSON, UTF-8, at most 11,264 bytes |
+
+The whole frame is at most 11,283 bytes. (The draft spec said 11,282; the
+prefix is 19 bytes, not 18.)
+
+The bridge treats any content that starts with `COLLIESOCKET-PAIR` as a
+pairing frame and never as an urgent message. It accepts a frame only when
+all of these hold, checked in this order before any JSON parsing:
+
+1. Its Signal connection is in encrypted mode and its account is allowed.
+2. The envelope's `sourceServiceId` equals the account's ACI (ASCII
+   case-insensitive). A missing source (sealed sender) or a PNI is refused.
+3. The frame is at most 11,283 bytes and starts with the exact 19-byte prefix
+   (other versions are refused).
+4. The request is valid UTF-8.
+5. The request's `intent` is `add_receiver`; `pair_bridge` is refused before
+   any session lookup.
+6. The session is active and bound to this account and this bridge's current
+   private generation.
+7. pairing/v1 authentication, the v4 receiver import and destination checks
+   pass.
+
+A rejected frame is acknowledged and dropped. A temporary storage failure
+(`state_unavailable` or `queue_full`) is left unacknowledged so Signal
+redelivers it; the session's expiry bounds those retries.
+
+## Security notes
+
+- Signal's provisioning service and message relay see only pairing/v1
+  ciphertext. The provisioning address and the QR are not secret: anyone who
+  sees the QR can send a request, and only the X25519 transcript
+  authenticates it. The listener's session binding and the bridge's sender,
+  intent and session checks narrow what a stray request can reach, but they
+  do not replace that authentication.
+- A failed delivery never ends a `pair_bridge` session, so a stranger who sees
+  the QR cannot use up the session with a bad request; they can make the
+  listener move to a new address, at most 32 times per session.
+- Arguments, events and logs never contain enrollment credentials or private
+  keys. `response` is ciphertext.
+
+## Tests
+
+- Unit tests in `src/ws/provisioning.rs` run a loopback provisioning peer:
+  exact-bytes delivery, acknowledgement then close, address rotation after
+  Signal's timeout close, rejection handling, the size limit, the deadline,
+  keepalives and invalid address frames.
+- Unit tests in `src/pairing_transport.rs` cover the frame prefix, the
+  11,283-byte bound, the sender check and the QR payload text; tests in
+  `src/cli/pairing.rs` cover the arguments.
+- `tests/signal_e2e.py` (with a `test-signal` build) runs the real binary
+  against fake Signal TLS servers: a phone-sealed `pair_bridge` request relayed
+  through the provisioning socket into pairing/v1, rotation, rejections,
+  cancellation and an unreachable Signal; and an `add_receiver` frame through
+  the running bridge, with sender, intent, size and version rejections and the
+  confirmation push.
