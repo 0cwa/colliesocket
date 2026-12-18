@@ -1,4 +1,6 @@
-# Signal-Native Pairing Transport Spec (Draft)
+# Signal-Native Pairing Transport Spec
+
+**Status:** the CollieSocket side is implemented ([#47](https://github.com/0cwa/colliesocket/pull/47)). The authoritative host interface (exact command, events, exit codes, QR shapes and bridge-frame sending rules) is [signal-pairing-transport-interface.md](signal-pairing-transport-interface.md); where this spec differs from it, the interface doc wins.
 
 ## Goal
 
@@ -30,7 +32,7 @@ The cryptographic [pairing/v1](../contracts/pairing/v1/README.md) contract (`Off
 1. **CollieSocket / Pack opens an outbound provisioning WebSocket:**
    - Connects to `wss://chat.signal.org/v1/websocket/provisioning/` using CollieSocket's pinned Signal root CA (`src/ws/tls.rs`).
    - Signal's server sends a `ProvisioningAddress` frame containing a temporary address. It is an opaque base64url token, not a UUID, and Signal closes the socket after 90 s, so the listener reconnects and Pack redraws the QR with the new address.
-   - CollieSocket creates a normal `pairing/v1` offer (`intent = "pair_bridge"`, `ttl <= 300s`).
+   - CollieSocket creates a normal `pairing/v1` offer (`intent = "pair_bridge"`, `ttl` 300 s by default, at most 600 s).
 2. **QR payload (`collie_pairing_transport: 2`):**
    ```json
    {
