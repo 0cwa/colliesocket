@@ -92,6 +92,18 @@ pub(crate) fn create(
     ttl: i64,
     account: Option<&str>,
 ) -> Result<Offer, Error> {
+    create_with_bridge(intent, host_label, provider_origin, ttl, account).map(|(offer, _)| offer)
+}
+
+/// Like [`create`], also returning the linked-device ID of the account's bridge
+/// that an `add_receiver` session is bound to (`None` for `pair_bridge`).
+pub(crate) fn create_with_bridge(
+    intent: Intent,
+    host_label: &str,
+    provider_origin: Option<&str>,
+    ttl: i64,
+    account: Option<&str>,
+) -> Result<(Offer, Option<u32>), Error> {
     match (intent, account) {
         (Intent::PairBridge, None) => (),
         (Intent::AddReceiver, Some(account)) if canonical_uuid(account, false) => {
@@ -134,7 +146,7 @@ pub(crate) fn create(
         vapid_public_key: vapid::get_vapid_pubkey().map_err(|_| KEY_ERROR)?.to_owned(),
         server_public_key: B64.encode(key.raw_public_key().map_err(|_| KEY_ERROR)?),
     };
-    open_store()?
+    let bridge = open_store()?
         .create_pairing(
             &offer.session_id,
             created_at,
@@ -144,7 +156,17 @@ pub(crate) fn create(
             account,
         )
         .map_err(|e| Error(e.code()))?;
-    Ok(offer)
+    Ok((offer, bridge))
+}
+
+impl Offer {
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub(crate) fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
 }
 
 pub(crate) fn status(id: &str, cancel: bool) -> Result<Value, Error> {
@@ -258,7 +280,27 @@ fn seal_receipt(
     Ok(sealed)
 }
 
+/// How a sealed request reached this host. Every channel runs the same
+/// pairing/v1 checks; the Signal channels add bindings before any lookup.
+#[derive(Clone, Copy)]
+pub(crate) enum Channel<'a> {
+    /// The protected local import (`pairing submit`).
+    Local,
+    /// A Signal provisioning socket opened for exactly one `pair_bridge` session.
+    SignalProvisioning { session_id: &'a str },
+    /// A frame from the account's own ACI to its bridge's Signal socket. Only
+    /// `add_receiver` sessions bound to this account and bridge generation.
+    SignalBridge {
+        account: &'a str,
+        generation: &'a str,
+    },
+}
+
 pub(crate) async fn submit(bytes: &[u8]) -> Result<Value, Error> {
+    submit_via(bytes, Channel::Local).await
+}
+
+pub(crate) async fn submit_via(bytes: &[u8], channel: Channel<'_>) -> Result<Value, Error> {
     if bytes.len() as u64 > MAX_REQUEST_BYTES {
         return Err(Error("input_too_large"));
     }
@@ -273,6 +315,22 @@ pub(crate) async fn submit(bytes: &[u8]) -> Result<Value, Error> {
     if !canonical_uuid(&request.session_id, true) {
         return Err(Error("invalid_session"));
     }
+    match channel {
+        Channel::Local => (),
+        Channel::SignalProvisioning { session_id } => {
+            if request.intent != Intent::PairBridge {
+                return Err(Error("unsupported_intent"));
+            }
+            if request.session_id != session_id {
+                return Err(Error("invalid_session"));
+            }
+        }
+        Channel::SignalBridge { .. } => {
+            if request.intent != Intent::AddReceiver {
+                return Err(Error("unsupported_intent"));
+            }
+        }
+    }
     let client = fixed_bytes::<32>(&request.client_public_key)?;
     let nonce = fixed_bytes::<12>(&request.nonce)?;
     let sealed = B64
@@ -285,6 +343,18 @@ pub(crate) async fn submit(bytes: &[u8]) -> Result<Value, Error> {
     let (offer_json, private) = open_store()?
         .load_pairing(&request.session_id)
         .map_err(|e| Error(e.code()))?;
+    if let Channel::SignalBridge {
+        account,
+        generation,
+    } = channel
+    {
+        let target = open_store()?
+            .receiver_pairing_target(&request.session_id)
+            .map_err(|e| Error(e.code()))?;
+        if target.as_ref().map(|(a, g)| (a.as_str(), g.as_str())) != Some((account, generation)) {
+            return Err(Error("invalid_session"));
+        }
+    }
     let offer: Offer = serde_json::from_str(&offer_json).map_err(|_| KEY_ERROR)?;
     if offer.session_id != request.session_id || offer.intent != request.intent {
         return Err(INVALID_ENVELOPE);

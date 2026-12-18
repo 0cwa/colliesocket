@@ -29,7 +29,7 @@ The cryptographic [pairing/v1](../contracts/pairing/v1/README.md) contract (`Off
 
 1. **CollieSocket / Pack opens an outbound provisioning WebSocket:**
    - Connects to `wss://chat.signal.org/v1/websocket/provisioning/` using CollieSocket's pinned Signal root CA (`src/ws/tls.rs`).
-   - Signal's server sends a `ProvisioningAddress` frame containing a temporary `uuid` (short-lived, ~90–300s).
+   - Signal's server sends a `ProvisioningAddress` frame containing a temporary address. It is an opaque base64url token, not a UUID, and Signal closes the socket after 90 s, so the listener reconnects and Pack redraws the QR with the new address.
    - CollieSocket creates a normal `pairing/v1` offer (`intent = "pair_bridge"`, `ttl <= 300s`).
 2. **QR payload (`collie_pairing_transport: 2`):**
    ```json
@@ -39,7 +39,7 @@ The cryptographic [pairing/v1](../contracts/pairing/v1/README.md) contract (`Off
      "offer": { "...exact pairing/v1 Offer..." }
    }
    ```
-   - No `submit_url` is needed (optional `submit_url` may still be omitted; if a Pack HTTPS tunnel is active, `submit_url` can optionally be included as a secondary fast path).
+   - No `submit_url` is needed (optional `submit_url` may still be omitted; if a Pack HTTPS tunnel is active, `submit_url` can optionally be included, used only as a fallback after a Signal failure).
 3. **Phone scans, consents, and seals:**
    - Collie IM validates `offer` with the unchanged `PairingV1.parseOffer` parser.
    - After explicit user approval, Collie IM registers the selected UnifiedPush distributor with `offer.vapid_public_key`, provisions the push-only linked device (`device_id` + `password`), and seals the v3 enrollment with `PairingV1.seal(...)`.
@@ -49,7 +49,7 @@ The cryptographic [pairing/v1](../contracts/pairing/v1/README.md) contract (`Off
    - Signal's server forwards the opaque base64 `body` over the open provisioning WebSocket to CollieSocket and returns `204`/`200` to the phone.
    - If Signal returns `404` (socket closed/expired) or `429`/network error, Collie IM falls back immediately to the existing **Share pairing request** dialog.
 5. **CollieSocket imports and confirms:**
-   - CollieSocket receives the `ProvisioningEnvelope` bytes on the provisioning WebSocket, enforces the 11,264-byte `PairingV1` request limit, and feeds the exact JSON bytes into `pairing::submit`.
+   - CollieSocket receives the raw request bytes (Signal base64-decodes `body`) as one `PUT /v1/message` on the provisioning WebSocket, enforces the 11,264-byte `PairingV1` request limit, and feeds the exact JSON bytes into `pairing::submit`.
    - CollieSocket closes the provisioning WebSocket immediately after consuming the session (or on expiry/cancel).
    - On success, CollieSocket connects to Signal as the new bridge device and sends an **encrypted v3 confirmation push** through the phone's UnifiedPush distributor, completing pairing on the phone.
    - On error (e.g., `invalid_endpoint` from `allowed_endpoints`), Pack displays the structured `pairing/v1` error code immediately on screen.
@@ -71,7 +71,7 @@ Linked devices may be rejected by Signal's `/v1/provisioning/{uuid}` endpoint (w
    ```
 2. **Phone seals and sends directly to the bridge over Signal:**
    - Linked device validates `offer` (`intent == "add_receiver"`), obtains its UnifiedPush endpoint, and seals the v4 receiver enrollment with `PairingV1.seal(...)`.
-   - Linked device sends an opaque Signal message addressed to `(selfAci, bridgeDeviceId)` with a distinct framing prefix (`COLLIESOCKET-PAIR\0\x01` + UTF-8 `sealed.json`, max 11,282 bytes)—using the same delivery path as `ControlFrameV4`.
+   - Linked device sends an opaque Signal message addressed to `(selfAci, bridgeDeviceId)` with a distinct framing prefix (`COLLIESOCKET-PAIR\0\x01` + UTF-8 `sealed.json`, max 11,283 bytes)—using the same delivery path as `ControlFrameV4`.
 3. **CollieSocket receives, verifies, and confirms:**
    - CollieSocket's existing Signal WebSocket handler recognizes the `COLLIESOCKET-PAIR\0\x01` prefix, verifies the sender is the same account (`selfAci`), enforces the session lookup + `PairingV1` X25519/AES-GCM decryption, and commits the v4 receiver enrollment.
    - CollieSocket sends an **encrypted v4 confirmation push** to the linked device's UnifiedPush endpoint.
@@ -89,6 +89,8 @@ Linked devices may be rejected by Signal's `/v1/provisioning/{uuid}` endpoint (w
 ---
 
 ## 4. Implementation Plan by Repository
+
+The command, events, exit codes, QR payloads and bridge frame that Pack and Collie IM build against are pinned in [the host interface](signal-pairing-transport-interface.md).
 
 1. **`colliesocket`:**
    - Add an outbound provisioning WebSocket client (`src/ws/provisioning.rs`) reusing `src/ws/tls.rs` (pinned Signal root CA) that obtains a provisioning `uuid`, waits for one bounded payload (`<= 11,264` bytes) until `expires_at` or cancel, and passes it to `pairing::submit`.

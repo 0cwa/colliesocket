@@ -25,9 +25,14 @@ pub struct Envelope {
     pub updated_pni: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(bool, optional, tag = "16")]
     pub story: ::core::option::Option<bool>,
-    /// NEXT ID: 18
     #[prost(bytes = "vec", optional, tag = "17")]
     pub reporting_token: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// COLLIESOCKET: Signal-Server's current Envelope sends the source as a
+    /// binary service ID (16-byte ACI, or 0x01 + 16-byte PNI) and reserves 11.
+    ///
+    /// NEXT ID: 20
+    #[prost(bytes = "vec", optional, tag = "19")]
+    pub source_service_id_binary: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 /// Nested message and enum types in `Envelope`.
 pub mod envelope {

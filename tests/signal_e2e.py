@@ -16,17 +16,24 @@ import json
 import os
 from pathlib import Path
 import queue
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
-from fake_signal import FakeSignal, FakeSignalError, create_tls_material, signal_envelope
+from fake_signal import (
+    FakeProvisioning, FakeSignal, FakeSignalError, create_tls_material, signal_envelope,
+)
 from server_cli import (
-    ACCOUNT, ENDPOINT_PATH, NOT_RUN, PASSWORD, ROOT, CheckFailure, Harness, Provider,
+    ACCOUNT, ENDPOINT_PATH, NOT_RUN, OTHER_ACCOUNT, PASSWORD, ROOT, CheckFailure, Harness, Provider,
     compact, encoded, fresh_port, private_file, require,
 )
+
+PAIR_FRAME_PREFIX = b"COLLIESOCKET-PAIR\0\x01"
+VAPID_PRIVATE = "DSqYuWchrB6yIMYJtidvqANeRQic4uWy34afzZRsZnI"
 
 
 def event_key_id(enrollment):
@@ -48,16 +55,73 @@ def event_key_id(enrollment):
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
+class Listener:
+    """One `pairing listen-signal` process; JSON-line events are read with deadlines."""
+
+    def __init__(self, harness, config, *arguments):
+        self.harness = harness
+        self.process = subprocess.Popen(
+            [str(harness.binary), "--config", str(config), "pairing", "listen-signal",
+             "--host-label", "Collie lab", "--cancel-on-stdin-close", *arguments],
+            cwd=harness.directory, env=harness.env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.lines = queue.Queue()
+        self.stdout = []
+        self.stderr = []
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=lambda: self.stderr.extend(self.process.stderr), daemon=True).start()
+
+    def _read_stdout(self):
+        for line in self.process.stdout:
+            self.stdout.append(line)
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def event(self, expected, timeout=20):
+        """Return the next event, which must be of the expected kind."""
+        try:
+            line = self.lines.get(timeout=timeout)
+        except queue.Empty as failure:
+            raise CheckFailure(f"{self.harness.stage}: no {expected} event from listen-signal") from failure
+        require(line is not None, f"{self.harness.stage}: listen-signal exited before its {expected} event")
+        value = json.loads(line)
+        require(isinstance(value, dict) and value.get("event") == expected,
+                f"{self.harness.stage}: expected a {expected} event, received {value.get('event')}")
+        return value
+
+    def cancel(self):
+        """Close stdin, which --cancel-on-stdin-close turns into a cancellation."""
+        self.process.stdin.close()
+
+    def finish(self, returncode):
+        """Require a prompt exit with the documented code and keep the output for redaction checks."""
+        try:
+            observed = self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            observed = None
+        self.close()
+        require(observed == returncode, f"{self.harness.stage}: listen-signal exited with {observed}")
+        require(self.lines.get(timeout=5) is None, f"{self.harness.stage}: listen-signal printed after its result")
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=5)
+        self.harness.outputs.extend([b"".join(self.stdout), b"".join(self.stderr)])
+
+
 class SignalHarness(Harness):
     """Trace synthetic envelopes through the real worker to independently decrypted pushes."""
 
-    def start_signal_worker(self, signal, ca_path=None, legacy_wake_until=0):
+    def start_signal_worker(self, signal, ca_path=None, legacy_wake_until=0, **overrides):
         """Launch the real worker against the fake WSS peer with captured trace logs."""
         config = self.make_config(
             push_only=False, webserver=False, ready_port=fresh_port(),
             test_signal_url=signal.url, test_signal_ca=str(ca_path or signal.ca_path),
-            legacy_wake_until=legacy_wake_until,
+            legacy_wake_until=legacy_wake_until, **overrides,
         )
+        self.worker_config = config
         stdout = (self.directory / f"worker-{self.config_serial}.stdout").open("w+b")
         stderr = (self.directory / f"worker-{self.config_serial}.stderr").open("w+b")
         self.worker_files = (stdout, stderr)
@@ -442,6 +506,271 @@ class SignalHarness(Harness):
         require(all(marker.encode() not in output for marker in markers for output in self.outputs),
                 "v4 Signal trace contained an endpoint or key")
 
+    @staticmethod
+    def pairing_contract():
+        spec = importlib.util.spec_from_file_location(
+            "pairing_transport_client", ROOT / "contracts/pairing/v1/tools/conformance.py")
+        pairing = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pairing)
+        return pairing
+
+    def provisioning_pairing_transport(self):
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+        self.stage = "pair_bridge over a fake Signal provisioning socket"
+        pairing = self.pairing_contract()
+        contract = ROOT / "contracts/pairing/v1"
+        database = self.directory / "provisioning-state" / "state.db"
+        enrollment = json.loads((ROOT / "contracts/encrypted-push/v3/fixtures/enrollment-keyed-v3.json").read_text())
+        enrollment.update(account_id=OTHER_ACCOUNT, password="SYNTHETIC-PROVISIONING-PASSWORD-CANARY")
+        enrollment["subscription"]["endpoint"] = self.provider.origin + "/SYNTHETIC-PROVISIONING-ENDPOINT"
+
+        def seal(offer, value):
+            client = X25519PrivateKey.generate()
+            return pairing.seal_request(offer, client, os.urandom(12), compact(value)), client
+
+        def state(config, session):
+            return self.cli("pairing", "status", session, config=config)["state"]
+
+        unused_ca, _, _ = create_tls_material(self.directory / "unused-provisioning-ca")
+        unreachable = self.make_config(
+            db=str(database), vapid_privkey=VAPID_PRIVATE, test_signal_ca=str(unused_ca),
+            test_signal_url=f"wss://127.0.0.1:{fresh_port()}/v1/websocket/")
+        self.cli("migrate", config=unreachable)
+        listener = Listener(self, unreachable)
+        try:
+            require(listener.event("result") == {"event": "result", "ok": False, "error": "signal_unavailable"},
+                    "unreachable Signal did not end with signal_unavailable")
+            listener.finish(1)
+        finally:
+            listener.close()
+        require(self.rows("SELECT count(*) FROM pairing_sessions", database=database) == [(0,)],
+                "a session was created without a Signal provisioning address")
+        self.mark("unreachable Signal provisioning ends with signal_unavailable before any pairing session exists")
+
+        offer_keys = {"event", "intent", "session_id", "expires_at", "offer_json",
+                      "signal_provisioning_uuid", "qr_payload"}
+        with FakeProvisioning(self.directory / "provisioning-tls") as signal:
+            config = self.make_config(db=str(database), vapid_privkey=VAPID_PRIVATE,
+                                      test_signal_url=signal.url, test_signal_ca=str(signal.ca_path))
+            listener = Listener(self, config)
+            try:
+                signal.wait_connected()
+                announced = listener.event("offer")
+                signal.wait_ack(signal.address_request_ids[-1])
+                offer = json.loads(announced["offer_json"])
+                session = offer["session_id"]
+                address = signal.addresses[-1]
+                require(set(announced) == offer_keys and announced["intent"] == "pair_bridge"
+                        and announced["session_id"] == session and announced["expires_at"] == offer["expires_at"]
+                        and announced["signal_provisioning_uuid"] == address,
+                        "provisioning offer event fields differ from the interface")
+                require(announced["qr_payload"] == '{"collie_pairing_transport":2,"signal_provisioning_uuid":'
+                        + json.dumps(address) + ',"offer":' + announced["offer_json"] + "}",
+                        "QR payload does not wrap the exact offer bytes")
+                pairing.validate("offer", announced["offer_json"].encode(), {"offer": pairing.schema(contract, "offer")})
+                require(state(config, session) == "active", "announced session is not active")
+                self.mark("listen-signal announces the exact pairing/v1 offer with Signal's provisioning address in a transport-2 QR payload")
+
+                def next_address(previous):
+                    signal.wait_connected()
+                    rotated = listener.event("offer")
+                    signal.wait_ack(signal.address_request_ids[-1])
+                    require(rotated["signal_provisioning_uuid"] == signal.addresses[-1] != previous
+                            and rotated["offer_json"] == announced["offer_json"]
+                            and rotated["session_id"] == session,
+                            "a new provisioning address did not re-announce the same offer")
+                    return rotated["signal_provisioning_uuid"]
+
+                signal.expire()
+                address = next_address(address)
+                self.mark("Signal's provisioning timeout rotates to a new address for the same offer")
+
+                request, client = seal(offer, enrollment)
+                forged, _ = seal({**offer, "host_label": "Other lab"}, enrollment)
+                for body, status, code in [
+                    (b" " * 11265, 413, "input_too_large"),
+                    (compact(forged), 200, "invalid_envelope"),
+                    (compact({**request, "intent": "add_receiver"}), 200, "unsupported_intent"),
+                    (compact({**request, "session_id": str(uuid.uuid4())}), 200, "invalid_session"),
+                ]:
+                    response = signal.wait_response(signal.deliver(body))
+                    require(response.get(2) == status, "provisioning message acknowledgement status differs")
+                    require(listener.event("rejected") == {"event": "rejected", "session_id": session, "error": code},
+                            f"relayed request was not rejected with {code}")
+                    address = next_address(address)
+                require(state(config, session) == "active", "a rejected relayed request closed the session")
+                self.mark("oversize, unauthenticated, add_receiver and other-session relays are rejected with pairing codes; the session stays active under a new address")
+
+                signal.wait_ack(signal.deliver(compact(request)))
+                result = listener.event("result")
+                listener.finish(0)
+                require(set(result) == {"event", "ok", "session_id", "intent", "response"} and result["ok"] is True
+                        and result["session_id"] == session and result["intent"] == "pair_bridge",
+                        "accepted provisioning result differs from the interface")
+                receipt = pairing.open_receipt(offer, request, result["response"], client)
+                pairing.schema(pairing.V3, "response").validate(receipt)
+                require(state(config, session) == "consumed", "accepted request did not consume the session")
+                require(self.rows("SELECT count(*) FROM encrypted_push_queue", database=database) == [(1,)],
+                        "accepted provisioning pairing did not queue one enrollment confirmation")
+                self.mark("relayed sealed bytes reach pairing::submit; the authenticated receipt opens and the session is consumed")
+            finally:
+                listener.close()
+
+        with FakeProvisioning(self.directory / "provisioning-cancel-tls") as signal:
+            config = self.make_config(db=str(database), vapid_privkey=VAPID_PRIVATE,
+                                      test_signal_url=signal.url, test_signal_ca=str(signal.ca_path))
+            listener = Listener(self, config)
+            try:
+                session = listener.event("offer")["session_id"]
+                listener.cancel()
+                require(listener.event("result") == {"event": "result", "ok": False, "error": "cancelled",
+                                                     "session_id": session}, "stdin close did not cancel")
+                listener.finish(1)
+            finally:
+                listener.close()
+            require(state(config, session) == "cancelled", "cancelled listener left its session open")
+            self.mark("closing stdin cancels the session and ends with error cancelled")
+
+            # A cancellation that cannot take the writer lock must not claim the session ended.
+            listener = Listener(self, config)
+            try:
+                session = listener.event("offer")["session_id"]
+                lock = sqlite3.connect(database, timeout=0, isolation_level=None)
+                try:
+                    lock.execute("BEGIN IMMEDIATE")
+                    listener.cancel()
+                    result = listener.event("result", timeout=90)
+                finally:
+                    lock.execute("ROLLBACK")
+                    lock.close()
+                require(result == {"event": "result", "ok": False, "error": "state_unavailable",
+                                   "session_id": session}, "an unstored cancellation was reported as cancelled")
+                listener.finish(1)
+            finally:
+                listener.close()
+            require(state(config, session) == "active", "an unstored cancellation changed the session")
+            self.cli("pairing", "cancel", session, config=config)
+            self.mark("a cancellation blocked by the SQLite writer lock ends with state_unavailable; the session stays active")
+
+            # A cancellation after another path consumed the session reports that instead,
+            # at once and not as an expiry, even when the session would expire shortly after.
+            listener = Listener(self, config, "--ttl-seconds", "4")
+            try:
+                offer = json.loads(listener.event("offer")["offer_json"])
+                session = offer["session_id"]
+                # A reaffirmation of the enrollment imported above.
+                request, _ = seal(offer, {**enrollment, "request_id": str(uuid.uuid4()),
+                                          "import_seq": enrollment["import_seq"] + 1})
+                self.cli("pairing", "submit", "--stdin", config=config, data=compact(request))
+                require(time.time() < offer["expires_at"], "the pasted request was not accepted before expiry")
+                listener.cancel()
+                cancelled = time.monotonic()
+                require(listener.event("result") == {"event": "result", "ok": False, "error": "session_consumed",
+                                                     "session_id": session},
+                        "a cancellation after consumption was not reported as session_consumed")
+                require(time.monotonic() - cancelled < 2, "a cancellation after consumption waited for expiry")
+                listener.finish(1)
+            finally:
+                listener.close()
+            require(state(config, session) == "consumed", "a late cancellation changed a consumed session")
+            self.mark("a cancellation after a pasted request consumed a short session ends at once with session_consumed")
+        markers = [enrollment["password"], enrollment["control_key"], "SYNTHETIC-PROVISIONING-ENDPOINT"]
+        require(all(marker.encode() not in output for marker in markers for output in self.outputs),
+                "provisioning pairing output exposed an enrollment secret")
+
+    def bridge_pairing_transport(self):
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+        self.stage = "add_receiver over the bridge's Signal socket"
+        pairing = self.pairing_contract()
+        receiver = json.loads((ROOT / "contracts/encrypted-push/v4/fixtures/receiver.json").read_text())
+        path = "/SYNTHETIC-SIGNAL-PAIRED-RECEIVER"
+        auth = bytes([92] * 16)
+        receiver.update(receiver_id=str(uuid.uuid4()), request_id=str(uuid.uuid4()),
+                        control_key=encoded(bytes([91] * 32)), label="Signal paired phone",
+                        device_id=self.enrollment["device_id"])
+        receiver["subscription"].update(endpoint=self.provider.origin + path,
+                                        p256dh=self.metadata["p256dh"], auth=encoded(auth))
+        arguments = ("--intent", "add_receiver", "--account-id", ACCOUNT)
+        sessions = self.rows("SELECT count(*) FROM pairing_sessions")
+        down = self.make_config(vapid_privkey=VAPID_PRIVATE, push_only=False, ready_port=fresh_port())
+        listener = Listener(self, down, *arguments)
+        try:
+            require(listener.event("result") == {"event": "result", "ok": False, "error": "bridge_unavailable"},
+                    "add_receiver without a running bridge did not end with bridge_unavailable")
+            listener.finish(1)
+        finally:
+            listener.close()
+        require(self.rows("SELECT count(*) FROM pairing_sessions") == sessions,
+                "a session was created without a running bridge")
+        self.mark("add_receiver without a running bridge ends with bridge_unavailable before any session exists")
+
+        credentials = f"{ACCOUNT}.{self.enrollment['device_id']}:{PASSWORD}"
+        listener = None
+        with FakeSignal(self.directory / "pairing-signal-tls", credentials) as signal:
+            try:
+                self.start_signal_worker(signal, vapid_privkey=VAPID_PRIVATE)
+                signal.wait_connected()
+                deadline = time.monotonic() + 15
+                while subprocess.run([str(self.binary), "--config", str(self.worker_config), "ready"],
+                                     env=self.env, cwd=self.directory, capture_output=True).returncode != 0:
+                    require(time.monotonic() < deadline, "Signal worker did not become ready")
+                    time.sleep(0.2)
+                listener = Listener(self, self.worker_config, *arguments)
+                announced = listener.event("offer")
+                offer = json.loads(announced["offer_json"])
+                session = offer["session_id"]
+                require(set(announced) == {"event", "intent", "session_id", "expires_at", "offer_json",
+                                           "bridge_device_id", "qr_payload"}
+                        and announced["intent"] == "add_receiver" and announced["session_id"] == session
+                        and announced["bridge_device_id"] == self.enrollment["device_id"],
+                        "add_receiver offer event fields differ from the interface")
+                require(announced["qr_payload"] == '{"collie_pairing_transport":2,"bridge_device_id":'
+                        + str(self.enrollment["device_id"]) + ',"signal_bridge_submit":true,"offer":'
+                        + announced["offer_json"] + "}", "QR payload does not wrap the exact offer bytes")
+                self.mark("listen-signal reports the bridge device ID and a transport-2 bridge QR payload")
+
+                client = X25519PrivateKey.generate()
+                request = pairing.seal_request(offer, client, os.urandom(12), compact(receiver))
+                frame = PAIR_FRAME_PREFIX + compact(request)
+                for envelope in [
+                    signal_envelope(content=frame, source_service_id=OTHER_ACCOUNT),
+                    signal_envelope(content=frame),
+                    signal_envelope(content=frame, source_service_id=b"\x01" + uuid.UUID(ACCOUNT).bytes),
+                    signal_envelope(content=frame, legacy_source_service_id=ACCOUNT),
+                    signal_envelope(content=PAIR_FRAME_PREFIX + compact({**request, "intent": "pair_bridge"}),
+                                    source_service_id=ACCOUNT),
+                    signal_envelope(content=PAIR_FRAME_PREFIX + b" " * 11265, source_service_id=ACCOUNT),
+                    signal_envelope(content=b"COLLIESOCKET-PAIR\0\x02" + compact(request), source_service_id=ACCOUNT),
+                ]:
+                    self.require_suppressed(signal, envelope)
+                require(self.cli("pairing", "status", session, config=self.worker_config)["state"] == "active",
+                        "a rejected pairing frame changed the session")
+                self.mark("the bridge ignores pairing frames from another sender, sealed sender, the account's PNI or only the retired string source, pair_bridge requests, oversize and unknown versions, without a wake")
+
+                # Binary field 19 only, as current Signal-Server sends it.
+                signal.wait_ack(signal.send_envelope(signal_envelope(content=frame, source_service_id=ACCOUNT)))
+                require(listener.event("result") == {"event": "result", "ok": True, "session_id": session,
+                                                     "intent": "add_receiver", "state": "consumed"},
+                        "accepted bridge frame did not end the listener with success")
+                listener.finish(0)
+                received, _, body = self.provider.take(timeout=5)
+                require(received == path, "bridge pairing confirmation went to the wrong endpoint")
+                event = json.loads(self.checker.decrypt(body, self.private, auth))
+                require(event["version"] == 4 and event["kind"] == "status" and event.get("code") == "enrollment_imported"
+                        and event["receiver_id"] == receiver["receiver_id"],
+                        "bridge pairing did not confirm the new receiver")
+                self.require_no_push()
+                self.mark("a sealed add_receiver frame from the account's own ACI is imported before the ACK and confirmed by push")
+            finally:
+                if listener is not None:
+                    listener.close()
+                self.stop_worker()
+        markers = [path, receiver["control_key"], encoded(auth)]
+        require(all(marker.encode() not in output for marker in markers for output in self.outputs),
+                "bridge pairing output exposed a receiver endpoint or key")
+
     def provider_failure_cases(self):
         """Exercise failures in a separate enrollment so stale state does not affect other cases."""
         self.stage = "provider failure fixture enrollment"
@@ -561,6 +890,8 @@ class SignalHarness(Harness):
 
         self.v3_private_import_and_worker_events()
         self.receiver_control_and_wake()
+        self.provisioning_pairing_transport()
+        self.bridge_pairing_transport()
 
         failure_directory = self.directory / "provider-failures"
         failure_directory.mkdir(mode=0o700)

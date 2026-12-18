@@ -93,7 +93,7 @@ impl PushStore {
         offer_json: &str,
         private_key: &[u8],
         account: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Option<u32>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -111,16 +111,30 @@ impl PushStore {
             "INSERT INTO pairing_sessions VALUES(?1,?2,?3,'active',?4,?5)",
             params![id, created_at, expires_at, offer_json, private_key],
         )?;
+        let mut bridge = None;
         if let Some(account) = account {
-            let (_, generation) = receivers::bridge_generation(&tx, account)?
+            let (device, generation) = receivers::bridge_generation(&tx, account)?
                 .ok_or(StoreError::SubscriptionMissing)?;
             tx.execute(
                 "INSERT INTO receiver_pairing_targets VALUES(?1,?2,?3)",
                 params![id, account, generation],
             )?;
+            bridge = Some(device);
         }
         tx.commit()?;
-        Ok(())
+        Ok(bridge)
+    }
+
+    /// The account and bridge generation an `add_receiver` session is bound to.
+    pub(crate) fn receiver_pairing_target(&mut self, id: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT account_id,generation FROM receiver_pairing_targets WHERE session_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     pub(crate) fn pairing_status(&mut self, id: &str) -> Result<SessionStatus> {
