@@ -102,8 +102,17 @@ fn check(file: &File, directory: bool) -> io::Result<()> {
         let _descriptor = Descriptor(descriptor);
         let token = current_user()?;
         let user = (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        if owner.is_null() || EqualSid(owner, user) == 0 || acl.is_null() {
-            return Err(unsafe_path());
+        if owner.is_null() || EqualSid(owner, user) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state owner differs from process user",
+            ));
+        }
+        if acl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state has no access control list",
+            ));
         }
         for index in 0..(*acl).AceCount {
             let mut raw = null_mut();
@@ -115,7 +124,10 @@ fn check(file: &File, directory: bool) -> io::Result<()> {
                 continue;
             }
             if kind != ACCESS_ALLOWED_ACE_TYPE {
-                return Err(unsafe_path());
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unrecognized access control entry",
+                ));
             }
             let sid = addr_of!((*raw.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
                 .cast_mut()
@@ -125,7 +137,10 @@ fn check(file: &File, directory: bool) -> io::Result<()> {
                 && IsWellKnownSid(sid, WinBuiltinAdministratorsSid) == 0
                 && IsWellKnownSid(sid, WinCreatorOwnerSid) == 0
             {
-                return Err(unsafe_path());
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "state grants access to an additional principal",
+                ));
             }
         }
         Ok(())
@@ -180,7 +195,7 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
         }
         let user = String::from_utf16(std::slice::from_raw_parts(string, len))
             .map_err(|_| unsafe_path())?;
-        let sddl: Vec<_> = format!("D:P(A;OICI;FA;;;{user})")
+        let sddl: Vec<_> = format!("O:{user}D:P(A;OICI;FA;;;{user})")
             .encode_utf16()
             .chain([0])
             .collect();
