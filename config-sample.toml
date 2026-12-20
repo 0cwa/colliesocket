@@ -8,6 +8,9 @@ port = 8020
 # Keep the database in a service-owned0700 directory with0600 database files.
 # Legacy wake-only mode is off; an explicit Unix expiry may be at most24h ahead.
 legacy_wake_until = 0
+# Persistent air-gapped Molly primary requires webserver=false and explicit
+# account IDs and provider origins. See contracts/molly-primary/v1/README.md.
+molly_primary = false
 # Synthetic tests may run the outbox without Signal connections.
 push_only = false
 # Readiness always binds127.0.0.1; do not expose this port through an edge.

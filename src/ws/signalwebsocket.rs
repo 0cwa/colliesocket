@@ -454,30 +454,19 @@ impl SignalWebSocket {
             .lock()
             .map_err(|_| eyre!("state_unavailable"))? = Instant::now();
         let attempted = if self.encrypted_mode {
-            // The guard atomically verifies the original connection tuple before
-            // enqueueing. False means this socket is obsolete; never downgrade.
-            push::enqueue_for_connection(
-                &self.current_connection()?,
-                self.private_generation
-                    .as_deref()
-                    .ok_or_else(|| eyre!("state_unavailable"))?,
-                "wake",
-                None,
-            )
-            .map_err(|_| eyre!("push_enqueue_failed"))?
+            let generation = self
+                .private_generation
+                .as_deref()
+                .ok_or_else(|| eyre!("state_unavailable"))?;
+            let queued =
+                push::enqueue_for_connection(&self.current_connection()?, generation, "wake", None);
+            // Independently authorized by the stored Molly route and socket generation.
+            // A failed encrypted delivery can never select a plaintext destination.
+            let molly = push::wake_molly(&self.original.uuid, generation)
+                .await
+                .unwrap_or(false);
+            queued.map_err(|_| eyre!("push_enqueue_failed"))? || molly
         } else {
-            #[cfg(all(feature = "test-signal", debug_assertions, colliesocket_test_signal))]
-            if config::get_test_signal_root().is_some()
-                && config::legacy_wake_enabled()
-                && config::is_uuid_valid(&self.original.uuid)
-            {
-                if crate::push_store::PushStore::open(config::get_db())
-                    .and_then(|mut store| store.wake_molly_receivers(&self.original))
-                    .is_err()
-                {
-                    log::warn!("test_receiver_enqueue_failed");
-                }
-            }
             // Keep the legacy authorization and bounded provider request in
             // one SQLite writer transaction, shared with encrypted imports.
             push::with_legacy_dispatch(&self.original, || {

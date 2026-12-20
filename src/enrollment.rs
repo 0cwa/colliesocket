@@ -197,7 +197,7 @@ pub fn status(account: Option<&str>) -> Result<Value, Error> {
     let registration = registrations.first().ok_or(Error("not_found"))?;
     if registrations
         .iter()
-        .any(|registration| registration.receiver_id.is_some())
+        .any(|registration| registration.receiver_id.is_some() || registration.is_molly_primary())
     {
         return Ok(json!({"enrollments": registrations}));
     }

@@ -398,7 +398,7 @@ class SignalHarness(Harness):
             finally:
                 self.stop_worker()
 
-    def pair_receivers(self, config, targets):
+    def pair_receivers(self, config, targets, signal=None):
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
         spec = importlib.util.spec_from_file_location(
             "pairing_signal_client", ROOT / "contracts/pairing/v1/tools/conformance.py")
@@ -418,16 +418,23 @@ class SignalHarness(Harness):
                              "--account-id", ACCOUNT, "--host-label", "Signal receiver", config=config)
             client = X25519PrivateKey.generate()
             request = pairing.seal_request(offer, client, os.urandom(12), compact(receiver))
-            response = self.cli("pairing", "submit", "--stdin", data=compact(request), config=config)
-            require(pairing.open_receipt(offer, request, response, client)["receiver_id"] == receiver["receiver_id"],
-                    "Signal receiver pairing returned the wrong ID")
+            if signal is None:
+                response = self.cli("pairing", "submit", "--stdin", data=compact(request), config=config)
+                require(pairing.open_receipt(offer, request, response, client)["receiver_id"] == receiver["receiver_id"],
+                        "Signal receiver pairing returned the wrong ID")
+            else:
+                frame = PAIR_FRAME_PREFIX + compact(request)
+                self.require_suppressed(signal, signal_envelope(content=frame, source_service_id=OTHER_ACCOUNT))
+                signal.wait_ack(signal.send_envelope(signal_envelope(content=frame, source_service_id=ACCOUNT)))
+                require(self.cli("pairing", "status", offer["session_id"], config=config)["state"] == "consumed",
+                        "Signal pairing did not consume the receiver offer")
             routes.append((path, receiver))
         return routes
 
     def molly_primary(self):
         """One synthetic air-gapped Molly registration, no encrypted primary."""
         self.stage = "Molly air-gapped registration"
-        deadline = int(time.time()) + 600
+        policy = dict(molly_primary=True, allowed_uuids=[ACCOUNT], vapid_privkey=VAPID_PRIVATE)
         credentials = f"{ACCOUNT}.2:{PASSWORD}"
 
         def check_molly(request):
@@ -436,22 +443,45 @@ class SignalHarness(Harness):
                     and "content-encoding" not in headers, "unexpected Molly wake")
 
         with FakeSignal(self.directory / "molly-tls", credentials) as signal:
-            config = self.make_config(test_signal_url=signal.url, test_signal_ca=str(signal.ca_path),
-                                      legacy_wake_until=deadline, vapid_privkey=VAPID_PRIVATE)
-            self.cli("connection", "add", ACCOUNT, "2", PASSWORD,
-                     self.provider.origin + ENDPOINT_PATH, config=config)
+            config = self.make_config(**policy)
+            line = f"connection add {ACCOUNT} 2 {PASSWORD} {self.provider.origin}{ENDPOINT_PATH}\n".encode()
+            command = ("connection", "import-molly")
+            self.cli(*command, data=line, error="molly_disabled")
+            for override in (dict(allowed_uuids=["*"]), dict(allowed_uuids=[]),
+                             dict(allowed_endpoints=["*"]), dict(webserver=True),
+                             dict(legacy_wake_until=int(time.time()) + 60)):
+                self.cli(*command, config=self.make_config(**(policy | override)), data=line,
+                         plain_error="invalid_molly_policy")
+            self.cli(*command, config=config, data=line.replace(ACCOUNT.encode(), OTHER_ACCOUNT.encode()),
+                     error="invalid_enrollment")
+            self.cli(*command, config=config, data=line + line, error="invalid_enrollment")
+            self.cli(*command, config=config, data=line.replace(self.provider.origin.encode(), b"https://other.invalid"),
+                     error="invalid_endpoint")
+            self.mark("persistent Molly requires private input, explicit account and provider, and no webserver")
+            qr = self.cli("qr-code", "molly-primary", config=config, raw=True)
+            require(b"type=airgapped" in qr, "Molly QR was not air-gapped")
+            self.cli("qr-code", "airgapped", config=config, error="legacy_disabled")
+            self.cli(*command, config=config, data=line)
             check_molly(self.provider.take())
-            self.stage = "check mixed pairing opt-in"
-            for disabled in (self.make_config(legacy_wake_until=deadline, vapid_privkey=VAPID_PRIVATE),
-                             self.make_config(test_signal_url=signal.url, test_signal_ca=str(signal.ca_path),
-                                              vapid_privkey=VAPID_PRIVATE)):
-                self.cli("pairing", "create", "--intent", "add_receiver", "--account-id", ACCOUNT,
-                         "--host-label", "Mixed proof", config=disabled, error="not_found")
-            self.mark("mixed pairing requires both loopback Signal and a live legacy deadline")
+            self.cli(*command, config=config, data=line, error="epoch_conflict")
+            self.stage = "replace Molly with identical credentials"
+            offer = self.cli("pairing", "create", "--intent", "add_receiver", "--account-id", ACCOUNT,
+                             "--host-label", "Mixed proof", config=config)
+            self.pair_receivers(config, [("OLD", 70)])
+            previous = self.rows("SELECT generation FROM receiver_bridges")
+            states = self.cli("enrollment", "status", ACCOUNT, config=config)["enrollments"]
+            require({row["mode"] for row in states} == {"molly_primary", "encrypted_v4"}
+                    and ENDPOINT_PATH not in json.dumps(states), "incorrect mixed status or endpoint disclosure")
+            self.cli(*command, "--replace", config=config, data=line)
+            check_molly(self.provider.take())
+            require(previous != self.rows("SELECT generation FROM receiver_bridges")
+                    and not self.rows("SELECT 1 FROM push_receivers")
+                    and not self.rows("SELECT 1 FROM receiver_push_queue")
+                    and self.rows("SELECT state,private_key FROM pairing_sessions WHERE session_id=?",
+                                  (offer["session_id"],)) == [("cancelled", None)],
+                    "relink retained a receiver, queue, offer key or bridge identity")
+            self.mark("identical relink rotates bridge identity and removes old receivers, offers and queued wakes")
             self.stage = "pair Collie receiver with Molly bridge"
-            [(path, receiver)] = self.pair_receivers(config, [("MIXED", 71)])
-            auth = self.checker.b64(receiver["subscription"]["auth"])
-
             def check_collie(request, kind):
                 target, headers, body = request
                 require(target == path and headers.get("content-encoding") == "aes128gcm"
@@ -462,10 +492,12 @@ class SignalHarness(Harness):
                         and event["import_id"] == receiver["request_id"], "wrong Collie event")
 
             try:
-                self.start_signal_worker(signal, legacy_wake_until=deadline, vapid_privkey=VAPID_PRIVATE)
+                self.start_signal_worker(signal, **policy)
                 signal.wait_connected()
+                [(path, receiver)] = self.pair_receivers(config, [("MIXED", 71)], signal)
+                auth = self.checker.b64(receiver["subscription"]["auth"])
                 check_collie(self.provider.take(timeout=5), "status")
-                self.mark("Molly registration supports sealed v4 receiver pairing and encrypted status")
+                self.mark("Molly bridge rejects a different Signal account and accepts sealed v4 pairing over Signal")
                 self.stage = "one urgent Signal envelope to both routes"
                 self.require_suppressed(signal, signal_envelope(urgent=False))
 
@@ -497,6 +529,34 @@ class SignalHarness(Harness):
                 self.mark("revoking Collie leaves Molly active on the same socket")
             finally:
                 self.stop_worker()
+
+        self.stage = "disable Molly wakes and restart"
+        [(path, receiver)] = self.pair_receivers(config, [("STILL-ENCRYPTED", 72)])
+        auth = self.checker.b64(receiver["subscription"]["auth"])
+        with FakeSignal(self.directory / "disabled-molly-tls", credentials) as signal:
+            try:
+                self.start_signal_worker(signal, **(policy | {"molly_primary": False}))
+                signal.wait_connected()
+                check_collie(self.provider.take(), "status")
+                signal.wait_ack(signal.send_envelope(signal_envelope(urgent=True)))
+                check_collie(self.provider.take(), "wake")
+                self.require_no_push()
+                self.mark("disabling Molly on restart suppresses generic wakes and preserves encrypted delivery")
+            finally:
+                self.stop_worker()
+
+        self.stage = "replace Molly credentials and endpoint"
+        rotated = line.replace(PASSWORD.encode(), b"synthetic-new-password").replace(
+            ENDPOINT_PATH.encode(), b"/SYNTHETIC-NEW-MOLLY")
+        self.cli(*command, "--replace", config=config, data=rotated)
+        require(self.provider.take()[0] == "/SYNTHETIC-NEW-MOLLY", "replacement woke the old endpoint")
+        self.cli("connection", "remove", ACCOUNT, config=config)
+        require(not self.rows("SELECT 1 FROM receiver_bridges") and not self.rows("SELECT 1 FROM connections"),
+                "removed Molly credentials remain")
+        require(all(marker not in output for output in self.outputs for marker in
+                    (PASSWORD.encode(), ENDPOINT_PATH.encode(), b"synthetic-new-password", b"/SYNTHETIC-NEW-MOLLY")),
+                "mixed registration exposed private material")
+        self.mark("credential rotation, removal and trace redaction")
 
     def receiver_control_and_wake(self):
         from cryptography.exceptions import InvalidTag

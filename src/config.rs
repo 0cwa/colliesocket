@@ -43,6 +43,7 @@ struct Config {
     allowed_uuids: Vec<String>,
     db: String,
     legacy_wake_until: i64,
+    molly_primary: bool,
     push_only: bool,
     ready_port: u16,
 }
@@ -99,6 +100,7 @@ impl Default for Config {
             allowed_uuids: vec![String::from("*")],
             db: default_db(env::var("STATE_DIRECTORY").ok().as_deref()),
             legacy_wake_until: 0,
+            molly_primary: false,
             push_only: false,
             ready_port: 8021,
         }
@@ -127,6 +129,9 @@ pub fn get_ready_port() -> u16 {
 }
 pub fn push_only() -> bool {
     get_cfg().push_only
+}
+pub fn molly_primary() -> bool {
+    get_cfg().molly_primary
 }
 pub fn legacy_wake_enabled() -> bool {
     let deadline = get_cfg().legacy_wake_until;
@@ -225,6 +230,10 @@ pub fn load_config(cli_config_path: Option<PathBuf>) {
             eprintln!("invalid_legacy_deadline");
             process::exit(1);
         }
+        if config.molly_primary && !config.valid_molly_policy() {
+            eprintln!("invalid_molly_policy");
+            process::exit(1);
+        }
         if config.ready_port == 0 {
             eprintln!("invalid_configuration");
             process::exit(1);
@@ -292,6 +301,24 @@ fn get_config_path(cli_config_path: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 impl Config {
+    fn valid_molly_policy(&self) -> bool {
+        !self.webserver
+            && self.legacy_wake_until == 0
+            && !self.allowed_uuids.is_empty()
+            && self
+                .allowed_uuids
+                .iter()
+                .all(|id| crate::push_store::canonical_uuid(id, false))
+            && !self.allowed_endpoints.is_empty()
+            && self.allowed_endpoints.iter().all(|origin| {
+                url::Url::parse(origin).is_ok_and(|url| {
+                    url.origin().ascii_serialization() == *origin
+                        && (url.scheme() == "https"
+                            || url.host_str() == Some("127.0.0.1") && url.scheme() == "http")
+                })
+            })
+    }
+
     fn is_uuid_valid(&self, uuid: &str) -> bool {
         self.allowed_uuids
             .iter()

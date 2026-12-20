@@ -458,11 +458,11 @@ class Harness:
 
     def migrations(self):
         self.stage = "migration and protected state modes"
-        require(self.cli("migrate") == {"schema_version": 7}, "migration did not select schema7")
+        require(self.cli("migrate") == {"schema_version": 8}, "migration did not select schema 8")
         require(stat.S_IMODE(self.db.parent.stat().st_mode) == 0o700, "state directory is not0700")
         require(stat.S_IMODE(self.db.stat().st_mode) == 0o600, "state database is not0600")
-        require(self.rows("PRAGMA user_version") == [(7,)], "SQLite schema marker differs from CLI")
-        require(self.cli("migrate") == {"schema_version": 7}, "migration is not idempotent")
+        require(self.rows("PRAGMA user_version") == [(8,)], "SQLite schema marker differs from CLI")
+        require(self.cli("migrate") == {"schema_version": 8}, "migration is not idempotent")
         before = self.snapshot()
 
         def expect_startup_hint(hint, mode):
@@ -513,7 +513,7 @@ class Harness:
                 self.cli("migrate", config=config, error="state_unavailable")
                 require(self.rows("PRAGMA user_version", database=database) == [(99,)], "future schema was downgraded")
             else:
-                require(self.cli("migrate", config=config) == {"schema_version": 7}, "upstream schema migration failed")
+                require(self.cli("migrate", config=config) == {"schema_version": 8}, "upstream schema migration failed")
             require(self.rows("SELECT * FROM connections", database=database) == [original], "migration changed legacy credentials or forbidden state")
         self.mark("upstream schemas0/1 preserve connection tuple and forbidden flag;future schema fails closed")
 
@@ -524,7 +524,7 @@ class Harness:
         original = alternate.read_bytes()
         literal = self.directory / "file:uri-state.db"
         config = self.make_config(db=literal.name, legacy_wake_until=int(time.time()) + 120)
-        require(self.cli("migrate", config=config) == {"schema_version": 7}, "literal filename did not migrate")
+        require(self.cli("migrate", config=config) == {"schema_version": 8}, "literal filename did not migrate")
         self.cli("connection", "add", LEGACY_ACCOUNT, "2", PASSWORD, self.provider.origin + ENDPOINT_PATH,
                  config=config)
         self.provider.take()
@@ -549,7 +549,7 @@ class Harness:
             return path
 
         def migrate(database, **options):
-            require(self.cli("migrate", **options) == {"schema_version": 7}, f"{self.stage}: migration failed")
+            require(self.cli("migrate", **options) == {"schema_version": 8}, f"{self.stage}: migration failed")
             require(stat.S_IMODE(database.stat().st_mode) == 0o600, f"{self.stage}: database is not 0600")
 
         omitted = self.make_config(db=None)
@@ -920,6 +920,28 @@ class Harness:
         self.cli("connection", "remove", OTHER_ACCOUNT)
         self.mark("stored receipt recovery bypasses unavailable .invalid destination/current destination policy;new request remains denied")
 
+    def molly_boundaries(self):
+        self.stage = "persistent Molly cannot replace encrypted enrollment"
+        config = self.make_config(molly_primary=True, allowed_uuids=[ACCOUNT, OTHER_ACCOUNT])
+        command = ("connection", "import-molly")
+        line = f"connection add {ACCOUNT} 2 {PASSWORD} {self.provider.origin}{ENDPOINT_PATH}".encode()
+        before = self.snapshot()
+        self.cli(*command, config=config, data=line, error="epoch_conflict")
+        self.cli(*command, "--replace", config=config, data=line, error="not_found")
+        require(self.snapshot() == before, "Molly import changed encrypted account")
+        self.stage = "Molly bridge resists implicit conversion"
+        other = line.replace(ACCOUNT.encode(), OTHER_ACCOUNT.encode())
+        self.cli(*command, config=config, data=other)
+        require(self.provider.take()[2] == b'{"urgent":true}', "unexpected initial Molly payload")
+        bridge = json.loads((ROOT / "contracts/encrypted-push/v4/fixtures/bridge.json").read_text())
+        bridge["account_id"] = OTHER_ACCOUNT
+        bridge["subscription"]["endpoint"] = self.provider.origin + "/OTHER-ENCRYPTED"
+        self.import_value(bridge, config=config, error="epoch_conflict")
+        self.cli("connection", "add", OTHER_ACCOUNT, "2", PASSWORD, self.provider.origin + ENDPOINT_PATH,
+                 config=self.make_config(legacy_wake_until=int(time.time()) + 60), error="encryption_required")
+        self.cli("connection", "remove", OTHER_ACCOUNT, config=config)
+        self.mark("Molly and encrypted primary imports cannot overwrite one another or downgrade to legacy")
+
     def legacy_boundaries(self):
         self.stage = "explicit bounded legacy wake and downgrade refusal"
         arguments = ("connection", "add", LEGACY_ACCOUNT, "2", PASSWORD, self.provider.origin + ENDPOINT_PATH)
@@ -1094,10 +1116,10 @@ class Harness:
                 DROP TRIGGER receiver_bridge_delete_guard;
                 PRAGMA user_version=6;
             """)
-        require(call("migrate") == {"schema_version": 7}, "schema 6 did not migrate")
+        require(call("migrate") == {"schema_version": 8}, "schema 6 did not migrate")
         require(self.rows("SELECT * FROM encrypted_push_queue", database=database) == legacy_lease and
                 self.rows("SELECT * FROM pairing_sessions", database=database) == pairing_rows,
-                "schema 7 migration changed legacy queue or pairing sessions")
+                "schema 8 migration changed legacy queue or pairing sessions")
         call("pairing", "cancel", session)
         with sqlite3.connect(database) as db:
             db.execute("UPDATE connections SET forbidden=1")
@@ -1319,6 +1341,7 @@ class Harness:
         self.encrypted_events_and_rotation()
         self.stale_and_recovery()
         self.authorization_and_receipts()
+        self.molly_boundaries()
         self.legacy_boundaries()
         self.worker_and_discovery()
         self.redaction_and_removal()

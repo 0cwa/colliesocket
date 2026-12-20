@@ -107,6 +107,20 @@ pub fn enqueue_for_connection(
         .map_err(|e| e.code())?
         .is_empty())
 }
+pub(crate) async fn wake_molly(account: &str, generation: &str) -> Result<bool, &'static str> {
+    if !config::molly_primary() || !config::is_uuid_valid(account) {
+        return Ok(false);
+    }
+    let mut store = PushStore::open(config::get_db()).map_err(|e| e.code())?;
+    tokio::time::timeout(
+        crate::push_store::LEGACY_DISPATCH_TIMEOUT,
+        store.wake_molly(account, generation),
+    )
+    .await
+    .map_err(|_| "state_unavailable")?
+    .map_err(|e| e.code())
+}
+
 /// Run legacy websocket/CLI wakes under the same cross-process import fence.
 /// The configured 10-second Tokio timeout bounds the callback; SQLite uses a
 /// separate 15-second busy wait for contending writers.
