@@ -158,10 +158,19 @@ pub fn verify_dir(path: &Path) -> io::Result<()> {
 
 /// Validate a file handle before reading or writing its contents.
 pub fn open_file(path: &Path, create: bool) -> io::Result<File> {
+    if create {
+        match create_new_file(path) {
+            Ok(file) => {
+                check(&file, false)?;
+                return Ok(file);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(create)
-        .create(create)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     check(&file, false)?;
@@ -171,6 +180,42 @@ pub fn open_file(path: &Path, create: bool) -> io::Result<File> {
 /// Create a directory with an inheritable, current-user-only DACL in a trusted parent.
 /// An existing directory is checked before use.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    with_private_attributes(path, |name, attributes| {
+        if unsafe { CreateDirectoryW(name, attributes) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        Ok(())
+    })?;
+    verify_dir(path)
+}
+
+/// Atomically create a user-owned private file, including for elevated callers.
+pub fn create_new_file(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    with_private_attributes(path, |name, attributes| unsafe {
+        let handle = CreateFileW(
+            name,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from_raw_handle(handle))
+    })
+}
+
+fn with_private_attributes<T>(
+    path: &Path,
+    create: impl FnOnce(*const u16, &SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -215,14 +260,8 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
-        if CreateDirectoryW(name.as_ptr(), &attributes) == 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::AlreadyExists {
-                return Err(error);
-            }
-        }
+        create(name.as_ptr(), &attributes)
     }
-    verify_dir(path)
 }
 
 #[cfg(test)]
@@ -234,6 +273,10 @@ mod tests {
         create_private_dir(&root).unwrap();
         let path = root.join("state");
         open_file(&path, true).unwrap();
+        assert_eq!(
+            create_new_file(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert!(open_file(&path, false).is_ok());
         std::fs::hard_link(&path, root.join("second")).unwrap();
         assert!(open_file(&path, false).is_err());
