@@ -1844,7 +1844,40 @@ fn protected_state_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
     }
     Ok(Some(file))
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn protected_state_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
+    use collie_windows_private_files::{open_file, verify_dir};
+    use std::io::ErrorKind;
+    use StatePathProblem::{Database, Directory, InvalidPath, Sidecar};
+    if path.file_name().is_none() || path.to_str() == Some(":memory:") {
+        return Err(StoreError::UnsafeStatePath(InvalidPath));
+    }
+    let parent = state_parent(path);
+    if create {
+        fs::create_dir_all(parent).map_err(|_| StoreError::UnsafeStatePath(Directory))?;
+    }
+    match verify_dir(parent) {
+        Err(err) if !create && err.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result.map_err(|_| StoreError::UnsafeStatePath(Directory))?,
+    }
+    let file = match open_file(path, create) {
+        Ok(file) => file,
+        Err(err) if !create && err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StoreError::UnsafeStatePath(Database)),
+    };
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match open_file(Path::new(&name), false) {
+            Ok(_) => (),
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(_) => return Err(StoreError::UnsafeStatePath(Sidecar)),
+        }
+    }
+    Ok(Some(file))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn protected_state_file(_: &Path, _: bool) -> Result<Option<fs::File>> {
     Err(StoreError::UnsafeStatePath(
         StatePathProblem::UnsupportedPlatform,

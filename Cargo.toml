@@ -71,3 +71,6 @@ proptest = "=1.7.0"
 
 # [build-dependencies]
 # prost-build = { version = "0.12" }
+
+[target.'cfg(windows)'.dependencies]
+collie-windows-private-files = { path = "crates/windows-private-files" }

@@ -15,6 +15,8 @@ COPY crates/colliesocket-push/Cargo.toml ./crates/colliesocket-push/Cargo.toml
 COPY crates/colliesocket-push/src/ ./crates/colliesocket-push/src/
 COPY crates/colliesocket-push/examples/ ./crates/colliesocket-push/examples/
 COPY crates/colliesocket-push/tests/ ./crates/colliesocket-push/tests/
+COPY crates/windows-private-files/Cargo.toml ./crates/windows-private-files/Cargo.toml
+COPY crates/windows-private-files/src/lib.rs ./crates/windows-private-files/src/lib.rs
 COPY tools/image/collect-runtime.sh /usr/local/bin/collect-runtime
 
 # The optional secret supplies a combined trusted CA bundle for a managed proxy.

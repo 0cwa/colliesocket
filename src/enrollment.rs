@@ -91,7 +91,14 @@ pub fn read_protected_file(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
     }
     bounded_read(file, limit)
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn read_protected_file(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
+    let file =
+        collie_windows_private_files::open_file(path, false).map_err(|_| Error("unsafe_file"))?;
+    bounded_read(file, limit)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn read_protected_file(_: &Path, _: u64) -> Result<Vec<u8>, Error> {
     Err(Error("unsafe_file"))
 }
