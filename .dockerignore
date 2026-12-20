@@ -18,6 +18,10 @@
 !crates/colliesocket-push/tests/
 !crates/colliesocket-push/tests/**
 !crates/colliesocket-push/LICENSE-web-push-native-MIT
+!crates/windows-private-files/
+!crates/windows-private-files/Cargo.toml
+!crates/windows-private-files/src/
+!crates/windows-private-files/src/lib.rs
 !tools/
 !tools/image/
 !tools/image/collect-runtime.sh
