@@ -438,6 +438,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "collie-windows-private-files"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "colliesocket-push"
 version = "0.1.0"
 dependencies = [
@@ -1932,6 +1939,7 @@ dependencies = [
  "async-trait",
  "base64",
  "clap",
+ "collie-windows-private-files",
  "colliesocket-push",
  "directories",
  "env_logger",
