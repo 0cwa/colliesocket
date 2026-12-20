@@ -398,20 +398,15 @@ class SignalHarness(Harness):
             finally:
                 self.stop_worker()
 
-    def receiver_control_and_wake(self):
-        from cryptography.exceptions import InvalidTag
+    def pair_receivers(self, config, targets):
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        self.stage = "Signal v4 receiver rotation and revocation"
         spec = importlib.util.spec_from_file_location(
             "pairing_signal_client", ROOT / "contracts/pairing/v1/tools/conformance.py")
         pairing = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(pairing)
-        config = self.make_config(vapid_privkey="DSqYuWchrB6yIMYJtidvqANeRQic4uWy34afzZRsZnI")
         fixture = ROOT / "contracts/encrypted-push/v4/fixtures/receiver.json"
         routes = []
-        for letter, byte in [("A", 71), ("B", 72)]:
+        for letter, byte in targets:
             receiver = json.loads(fixture.read_text())
             path = f"/SYNTHETIC-SIGNAL-V4-{letter}"
             receiver.update(receiver_id=str(uuid.uuid4()), request_id=str(uuid.uuid4()),
@@ -427,6 +422,89 @@ class SignalHarness(Harness):
             require(pairing.open_receipt(offer, request, response, client)["receiver_id"] == receiver["receiver_id"],
                     "Signal receiver pairing returned the wrong ID")
             routes.append((path, receiver))
+        return routes
+
+    def molly_primary(self):
+        """One synthetic air-gapped Molly registration, no encrypted primary."""
+        self.stage = "Molly air-gapped registration"
+        deadline = int(time.time()) + 600
+        credentials = f"{ACCOUNT}.2:{PASSWORD}"
+
+        def check_molly(request):
+            path, headers, body = request
+            require(path == ENDPOINT_PATH and body == b'{"urgent":true}'
+                    and "content-encoding" not in headers, "unexpected Molly wake")
+
+        with FakeSignal(self.directory / "molly-tls", credentials) as signal:
+            config = self.make_config(test_signal_url=signal.url, test_signal_ca=str(signal.ca_path),
+                                      legacy_wake_until=deadline, vapid_privkey=VAPID_PRIVATE)
+            self.cli("connection", "add", ACCOUNT, "2", PASSWORD,
+                     self.provider.origin + ENDPOINT_PATH, config=config)
+            check_molly(self.provider.take())
+            self.stage = "check mixed pairing opt-in"
+            for disabled in (self.make_config(legacy_wake_until=deadline, vapid_privkey=VAPID_PRIVATE),
+                             self.make_config(test_signal_url=signal.url, test_signal_ca=str(signal.ca_path),
+                                              vapid_privkey=VAPID_PRIVATE)):
+                self.cli("pairing", "create", "--intent", "add_receiver", "--account-id", ACCOUNT,
+                         "--host-label", "Mixed proof", config=disabled, error="not_found")
+            self.mark("mixed pairing requires both loopback Signal and a live legacy deadline")
+            self.stage = "pair Collie receiver with Molly bridge"
+            [(path, receiver)] = self.pair_receivers(config, [("MIXED", 71)])
+            auth = self.checker.b64(receiver["subscription"]["auth"])
+
+            def check_collie(request, kind):
+                target, headers, body = request
+                require(target == path and headers.get("content-encoding") == "aes128gcm"
+                        and len(body) == 4096, "incorrect Collie route or encryption")
+                event = json.loads(self.checker.decrypt(body, self.private, auth))
+                require(event["version"] == 4 and event["kind"] == kind
+                        and event["receiver_id"] == receiver["receiver_id"]
+                        and event["import_id"] == receiver["request_id"], "wrong Collie event")
+
+            try:
+                self.start_signal_worker(signal, legacy_wake_until=deadline, vapid_privkey=VAPID_PRIVATE)
+                signal.wait_connected()
+                check_collie(self.provider.take(timeout=5), "status")
+                self.mark("Molly registration supports sealed v4 receiver pairing and encrypted status")
+                self.stage = "one urgent Signal envelope to both routes"
+                self.require_suppressed(signal, signal_envelope(urgent=False))
+
+                def expect_both():
+                    signal.wait_ack(signal.send_envelope(signal_envelope(urgent=True)))
+                    first, second = self.provider.take(), self.provider.take()
+                    if first[0] == path:
+                        first, second = second, first
+                    check_molly(first)
+                    check_collie(second, "wake")
+                    self.require_no_push()
+
+                expect_both()
+                self.mark("one urgent envelope produced exactly one generic Molly wake and one decrypted v4 wake")
+                self.stage = "Molly endpoint unavailable"
+                self.provider.respond_by_path[ENDPOINT_PATH] = lambda: 503
+                try:
+                    expect_both()
+                finally:
+                    del self.provider.respond_by_path[ENDPOINT_PATH]
+                self.mark("Molly endpoint HTTP 503 did not suppress the encrypted Collie wake")
+                self.stage = "revoke Collie while Molly stays active"
+                self.cli("enrollment", "revoke", "--account-id", ACCOUNT,
+                         "--receiver-id", receiver["receiver_id"], config=config)
+                signal.wait_ack(signal.send_envelope(signal_envelope(urgent=True)))
+                check_molly(self.provider.take(timeout=5))
+                self.require_no_push()
+                require(signal.connection_count == 1, "expected one Signal connection")
+                self.mark("revoking Collie leaves Molly active on the same socket")
+            finally:
+                self.stop_worker()
+
+    def receiver_control_and_wake(self):
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        self.stage = "Signal v4 receiver rotation and revocation"
+        config = self.make_config(vapid_privkey=VAPID_PRIVATE)
+        routes = self.pair_receivers(config, [("A", 71), ("B", 72)])
         (path_a, a), (path_b, b) = routes
         rotated_path = "/SYNTHETIC-SIGNAL-V4-ROTATED"
         rotated_auth = bytes([73] * 16)
@@ -818,7 +896,7 @@ class SignalHarness(Harness):
             finally:
                 self.stop_worker()
 
-    def run(self):
+    def run(self, molly_primary=False):
         """Exercise dispatch, suppression, TLS verification and redaction with synthetic peers."""
         self.stage = "test-signal build preflight (cargo build --locked --features test-signal)"
         # Ordinary/release binaries ignore the compiled-out fields. Refuse them
@@ -829,6 +907,8 @@ class SignalHarness(Harness):
             test_signal_ca=str(self.directory / "missing-test-ca.pem"),
         )
         self.cli("migrate", config=probe, plain_error="invalid_test_signal_configuration")
+        if molly_primary:
+            return self.molly_primary()
         self.stage = "synthetic enrollment"
         receipt = self.import_value(self.enrollment)
         require(receipt["status"] == "accepted" and self.queued() == 0,
@@ -917,6 +997,7 @@ class SignalHarness(Harness):
 def main():
     """Run the isolated synthetic suite and emit a redacted, nonempty result record."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--molly-primary", action="store_true", help="run only the mixed bridge proof")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/mollysocket")
     parser.add_argument("--output", type=Path, help="optional redacted JSON result path")
     parser.add_argument(
@@ -924,6 +1005,8 @@ def main():
         help="optional private base64 artifact with synthetic v3 provider ciphertext bodies",
     )
     arguments = parser.parse_args()
+    if arguments.molly_primary and arguments.capture_v3_body:
+        parser.error("the Molly proof produces no v3 bodies")
     binary = arguments.binary.resolve()
     if not binary.is_file():
         parser.error("build first with cargo build --locked --features test-signal")
@@ -940,6 +1023,8 @@ def main():
         "python": sys.version.split()[0], "cryptography": checker.cryptography.__version__,
         "openssl": checker.backend.openssl_version_text(), "checks": [], "not_run": NOT_RUN,
     }
+    if arguments.molly_primary:
+        result["scope"] = "fake Signal TLS websocket to Molly and encrypted v4 loopback routes; not device delivery"
     provider = Provider()
     harness = None
     try:
@@ -948,7 +1033,7 @@ def main():
             directory.chmod(0o700)
             harness = SignalHarness(directory, binary, provider, checker, metadata)
             try:
-                harness.run()
+                harness.run(arguments.molly_primary)
                 require(harness.checks, "zero Signal integration checks ran")
                 result["result"] = "PASS"
             except (CheckFailure, FakeSignalError) as failure:

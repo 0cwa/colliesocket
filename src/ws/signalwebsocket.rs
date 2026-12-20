@@ -466,6 +466,18 @@ impl SignalWebSocket {
             )
             .map_err(|_| eyre!("push_enqueue_failed"))?
         } else {
+            #[cfg(all(feature = "test-signal", debug_assertions, colliesocket_test_signal))]
+            if config::get_test_signal_root().is_some()
+                && config::legacy_wake_enabled()
+                && config::is_uuid_valid(&self.original.uuid)
+            {
+                if crate::push_store::PushStore::open(config::get_db())
+                    .and_then(|mut store| store.wake_molly_receivers(&self.original))
+                    .is_err()
+                {
+                    log::warn!("test_receiver_enqueue_failed");
+                }
+            }
             // Keep the legacy authorization and bounded provider request in
             // one SQLite writer transaction, shared with encrypted imports.
             push::with_legacy_dispatch(&self.original, || {

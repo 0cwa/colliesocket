@@ -79,7 +79,34 @@ pub(super) fn verify_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Loopback proof only. Bind the offer to Molly's air-gapped registration.
+// A production bridge needs a durable random generation even on identical re-link.
+#[cfg(all(feature = "test-signal", debug_assertions, colliesocket_test_signal))]
+fn molly_bridge(db: &Connection, account: &str) -> Result<Option<(u32, String)>> {
+    if crate::config::get_test_signal_root().is_none()
+        || !crate::config::legacy_wake_enabled()
+        || is_enrolled(db, account)?
+    {
+        return Ok(None);
+    }
+    let row: Option<(u32, String, String)> = db
+        .query_row(
+            "SELECT device_id,password,endpoint FROM connections WHERE uuid=?1 AND forbidden=0",
+            [account],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(device, password, endpoint)| {
+        Ok((device, digest(&(account, device, password, endpoint))?))
+    })
+    .transpose()
+}
+
 pub(super) fn bridge_generation(db: &Connection, account: &str) -> Result<Option<(u32, String)>> {
+    #[cfg(all(feature = "test-signal", debug_assertions, colliesocket_test_signal))]
+    if let Some(bridge) = molly_bridge(db, account)? {
+        return Ok(Some(bridge));
+    }
     Ok(db.query_row(
         "SELECT c.device_id,COALESCE(b.generation,g.generation)
          FROM connections c LEFT JOIN receiver_bridges b ON b.account_id=c.uuid
@@ -460,6 +487,10 @@ impl PushStore {
 }
 
 fn current_socket(db: &Connection, co: &crate::db::Connection, expected: &str) -> Result<bool> {
+    #[cfg(all(feature = "test-signal", debug_assertions, colliesocket_test_signal))]
+    if let Some((_, generation)) = molly_bridge(db, &co.uuid)? {
+        return Ok(generation == expected);
+    }
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM connections c LEFT JOIN receiver_bridges b ON b.account_id=c.uuid
          LEFT JOIN encrypted_subscription_generations g ON g.account_id=c.uuid
@@ -471,6 +502,19 @@ fn current_socket(db: &Connection, co: &crate::db::Connection, expected: &str) -
 }
 
 impl PushStore {
+    #[cfg(all(feature = "test-signal", debug_assertions, colliesocket_test_signal))]
+    pub(crate) fn wake_molly_receivers(&mut self, co: &crate::db::Connection) -> Result<()> {
+        let generation = digest(&(&co.uuid, co.device_id, &co.password, &co.endpoint))?;
+        self.enqueue_routes(
+            &co.uuid,
+            Some((co, &generation)),
+            "wake",
+            None,
+            crate::push::now(),
+        )?;
+        Ok(())
+    }
+
     /// All routes are selected under the same socket and subscription snapshot.
     /// A full or inactive route cannot block another route on the same bridge.
     pub(crate) fn enqueue_routes(
