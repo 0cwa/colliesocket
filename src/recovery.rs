@@ -1449,6 +1449,10 @@ pub fn map_http_status_to_state(status: u16) -> &'static str {
 }
 
 async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value, &'static str> {
+    if !config::is_uuid_valid(&claim.account_id) {
+        finish_recovery_claim(db_path, &claim, "failed", None, true, None, now())?;
+        return Err("invalid_enrollment");
+    }
     let current_time = now();
     if claim.delivery_mode == DeliveryMode::BoundedTtl && current_time >= claim.expires_at {
         finish_recovery_claim(db_path, &claim, "expired", None, true, None, current_time)?;

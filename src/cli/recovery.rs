@@ -94,6 +94,12 @@ pub enum RecoveryCommand {
 
 pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
     match command {
+        RecoveryCommand::Relay { account_id, .. }
+        | RecoveryCommand::CheckPending { account_id, .. }
+            if !crate::config::is_uuid_valid(account_id) =>
+        {
+            Err("invalid_enrollment")
+        }
         RecoveryCommand::ConfirmGrant {
             receipt_file,
             stdin,

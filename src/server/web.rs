@@ -52,6 +52,9 @@ fn discover() -> Json<Value> {
 
 #[post("/v1/recovery/check-pending", data = "<body>")]
 fn check_pending(body: Json<CheckPendingBody>) -> (Status, Json<Value>) {
+    if !config::is_uuid_valid(&body.account_id) {
+        return (Status::Forbidden, Json(json!({ "error": "unauthorized" })));
+    }
     let db_path = Path::new(config::get_db());
     match recovery::device_check_pending(
         db_path,
