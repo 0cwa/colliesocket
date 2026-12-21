@@ -95,7 +95,15 @@ CREATE TABLE IF NOT EXISTS recovery_commands(
     )),
     http_status INTEGER,
     updated_at INTEGER NOT NULL
-)";
+);
+CREATE TABLE IF NOT EXISTS recovery_retired_ids(
+    command_id TEXT PRIMARY KEY NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS retire_reconnect_command
+BEFORE DELETE ON recovery_commands WHEN OLD.delivery_mode = 1
+BEGIN
+    INSERT OR IGNORE INTO recovery_retired_ids(command_id) VALUES (OLD.command_id);
+END;";
 
 #[derive(Debug, Clone)]
 pub struct RecoveryTarget {
@@ -1160,11 +1168,12 @@ pub fn expire_stale_recovery(db_path: &Path, current_time: i64) -> Result<usize,
         )
         .map_err(|_| "db_unavailable")?;
     let prune_before = current_time.saturating_sub(TERMINAL_RETENTION_SECONDS);
-    let _ = conn.execute(
+    conn.execute(
         "DELETE FROM recovery_commands
          WHERE state NOT IN ('queued', 'accepted_by_provider') AND updated_at <= ?1",
         params![prune_before],
-    );
+    )
+    .map_err(|_| "db_unavailable")?;
     Ok(expired + stranded)
 }
 
@@ -1213,7 +1222,8 @@ pub fn enqueue_recovery_envelope(
                 subscription_epoch, grant_revision, action, delivery_mode,
                 envelope_json, issued_at, expires_at, attempts, next_attempt_at,
                 lease_until, lease_token, state, http_status, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, NULL, NULL, 'queued', NULL, ?12)",
+            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, NULL, NULL, 'queued', NULL, ?12
+              WHERE NOT EXISTS (SELECT 1 FROM recovery_retired_ids WHERE command_id = ?1)",
             params![
                 command_id,
                 target.account_id,
@@ -2079,6 +2089,25 @@ mod tests {
             cancel_recovery_command(&db, enq["command_id"].as_str().unwrap(), t0 + 5).unwrap();
         assert_eq!(cancel["cancelled_on_relay"], true);
         assert_eq!(cancel["device_cancelled_verified"], false);
+
+        // Status can expire, but the signed reconnect intent has no expiry.
+        let later = t0 + TERMINAL_RETENTION_SECONDS + 6;
+        expire_stale_recovery(&db, later).unwrap();
+        let store = open_store(&db).unwrap();
+        let count: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM recovery_commands WHERE command_id = ?1",
+                [enq["command_id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(store);
+        assert_eq!(
+            enqueue_recovery_envelope(&db, &acct, &recv_erase, &erase_pay, later).unwrap_err(),
+            "duplicate_command_id"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
