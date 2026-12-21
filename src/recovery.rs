@@ -1533,29 +1533,15 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
         }
     };
 
-    // Compute fresh remaining TTL after DB work; until_reconnect uses bounded wake TTL.
-    let ttl = match claim.delivery_mode {
-        DeliveryMode::BoundedTtl => {
-            let rem = claim.expires_at.saturating_sub(now());
-            if rem <= 0 {
-                finish_recovery_claim(db_path, &claim, "expired", None, true, None, now())?;
-                return Ok(json!({
-                    "command_id": claim.command_id,
-                    "state": "expired",
-                    "expires_at": claim.expires_at,
-                    "attempts": claim.attempts,
-                    "device_receipt_verified": false,
-                }));
-            }
-            rem.clamp(1, MAX_LIFETIME_SECONDS) as u32
-        }
-        DeliveryMode::UntilReconnect => MAX_LIFETIME_SECONDS as u32,
+    let expires_opt = match claim.delivery_mode {
+        DeliveryMode::BoundedTtl => Some(claim.expires_at),
+        DeliveryMode::UntilReconnect => None,
     };
 
     let url = url::Url::parse(&subscription.endpoint).map_err(|_| "invalid_endpoint")?;
     let db_for_check = db_path.to_path_buf();
     let claim_for_check = claim.clone();
-    match post_allowed::post_recovery_encrypted_if(url, body, ttl, move || {
+    match post_allowed::post_recovery_encrypted_at(url, body, expires_opt, move || {
         final_send_guard(&db_for_check, &claim_for_check)
     })
     .await
