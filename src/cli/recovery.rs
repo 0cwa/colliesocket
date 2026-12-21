@@ -55,6 +55,11 @@ pub enum RecoveryCommand {
         #[arg(long, conflicts_with = "envelope_file")]
         stdin: bool,
     },
+    /// Drain one due queued recovery command within its original signed deadline.
+    Drain {
+        #[arg(long)]
+        once: bool,
+    },
     /// Inspect local relay delivery status for a command_id.
     Status {
         #[arg(long)]
@@ -187,6 +192,12 @@ pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
                 return Err("missing_envelope_input");
             };
             crate::recovery::relay_envelope(account_id, receiver_id, &payload_bytes).await
+        }
+        RecoveryCommand::Drain { once } => {
+            if !once {
+                return Err("once_required");
+            }
+            crate::recovery::drain_recovery_once().await
         }
         RecoveryCommand::Status { command_id } => {
             crate::recovery::query_status(std::path::Path::new(crate::config::get_db()), command_id)

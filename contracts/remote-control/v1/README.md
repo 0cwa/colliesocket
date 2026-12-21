@@ -66,12 +66,29 @@ Verification must use strict RFC 8032 Ed25519 verification against the enrolled 
 - Ordinary wake/test/status events keep their existing 5-minute (`300` s) TTL unchanged.
 - `remote-control/v1` has its own bounded offline delivery window of at most **24 hours** (`86400` s).
 - The signed `expires_at` must be shown explicitly to the owner before confirmation and must never be extended by relays or retries.
+- Relays must persist bounded pending delivery state (including the exact pre-authorized signed envelope, `attempts`, `next_attempt_at`, and lease token) so interrupted requests and transient push outages can retry the **same signed intent** within its original deadline.
+- On every dispatch attempt, recheck target routing (single confirmed active `encrypted_v4` receiver, unchanged generation/epoch, `connections.forbidden == 0`) and expiry (`now < expires_at`). Expire stale queued rows cleanly and clear stored envelopes once terminal.
 - Reject commands if:
   - `issued_at > now + 60` (future skew tolerance: 60 seconds),
   - `now >= expires_at` (expired),
   - `expires_at <= issued_at` or `expires_at - issued_at > 86400`,
   - `command_id` was already accepted (replay), or
   - local monotonic clock high-water exceeds `now + 60` (clock rollback).
+
+## Endpoint Refresh vs. Owner Key Rotation
+
+- **Endpoint refresh** (updating push URL, `p256dh`, `auth`, or `subscription_epoch` through the verified control channel without changing device identity or controller key): **preserves** the existing recovery grant and `enrollment_generation`. Route refresh must never grant or move authority to another installation or account.
+- **Owner key rotation** (replacing the controller Ed25519 verifying key), re-enrollment, disable/re-enable, restore, unlink, or account replacement: **invalidates** old grants immediately and strictly increments `enrollment_generation`.
+
+## Released Owner Flow vs. Offline Signing CLI
+
+The released owner flow (trusted local desktop controller) requires:
+- A locally verified enrollment receipt advertising `"remote-control/v1"`.
+- Protected local key custody (never plaintext seeds in server state, logs, arguments, backups, or crash reports).
+- Fresh local authentication before signing.
+- An explicit preview showing exact target (product, installation, generation), action (`lock` or `erase`), and signed deadline (`expires_at`) before confirmation. For `erase`, a separate destructive confirmation naming the phone is mandatory.
+
+Low-level raw signing CLI subcommands (`recovery sign`) are strictly for offline tooling and synthetic testing — they must never be used to bypass the trusted controller's receipt verification, key custody, fresh auth, or preview checks.
 
 ## Delivery States
 
