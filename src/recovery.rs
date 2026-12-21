@@ -262,11 +262,13 @@ pub fn confirm_recovery_grant(
         u64,
         i64,
         String,
+        String,
+        i64,
     )> = tx
         .query_row(
             "SELECT enrollment_generation, controller_public_key, device_public_key,
                     installation_id, product, erase_allowed, erase_after_unlink_consented,
-                    grant_revision, revoked, link_state
+                    grant_revision, revoked, link_state, receiver_generation, subscription_epoch
              FROM recovery_grants
              WHERE account_id = ?1 AND receiver_id = ?2",
             params![account_id, receiver_id],
@@ -282,6 +284,8 @@ pub fn confirm_recovery_grant(
                     row.get::<_, i64>(7)? as u64,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
                 ))
             },
         )
@@ -300,6 +304,8 @@ pub fn confirm_recovery_grant(
             prev_rev,
             prev_revoked,
             prev_link_state,
+            prev_receiver_gen,
+            prev_epoch,
         )) => {
             if prev_revoked == 1 && enrollment_generation <= prev_gen {
                 return Err("grant_revoked_replay_rejected");
@@ -309,6 +315,11 @@ pub fn confirm_recovery_grant(
             }
             if enrollment_generation < prev_gen {
                 return Err("generation_rollback");
+            }
+            if enrollment_generation == prev_gen
+                && (prev_receiver_gen != generation || prev_epoch != subscription_epoch)
+            {
+                return Err("stale_receipt_cannot_rebind_replacement");
             }
             let identity_or_consent_changed = prev_pk != controller_public_key
                 || prev_dev_pk != device_public_key
