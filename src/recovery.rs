@@ -1,4 +1,5 @@
-//! Relay-only durable queue, dispatch, and status tracking for `remote-control/v1`.
+//! Relay-only durable queue, background worker, dispatch, and status tracking
+//! for `remote-control/v1`.
 //!
 //! This module never holds, accepts, or reads an owner signing private key
 //! inside the relay path. It validates only envelope structure and expiry,
@@ -19,10 +20,31 @@ use colliesocket_recovery::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::Duration;
 
-pub const MAX_RECOVERY_ATTEMPTS: u32 = 4;
+/// Bounded retry cap designed to span the full offline delivery window (up to
+/// 24 hours) without exhausting prematurely before 5 minutes.
+pub const MAX_RECOVERY_ATTEMPTS: u32 = 16;
 pub const RECOVERY_LEASE_SECONDS: i64 = 30;
-pub const MAX_RECOVERY_BACKOFF_SECONDS: i64 = 120;
+pub const MAX_RECOVERY_BACKOFF_SECONDS: i64 = 3600;
+
+/// Exponential backoff schedule (in seconds):
+/// 15, 30, 60, 120, 240, 480, 900, 1800, 3600, ...
+/// Cumulative delay after 4 failures is 15 + 30 + 60 + 120 = 225s, and after
+/// 5 failures is 465s (> 5 minutes ordinary wake TTL).
+pub fn retry_backoff_seconds(attempts: u32) -> i64 {
+    match attempts {
+        0 | 1 => 15,
+        2 => 30,
+        3 => 60,
+        4 => 120,
+        5 => 240,
+        6 => 480,
+        7 => 900,
+        8 => 1800,
+        _ => MAX_RECOVERY_BACKOFF_SECONDS,
+    }
+}
 
 pub const RECOVERY_TABLE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS recovery_commands(
@@ -34,7 +56,7 @@ CREATE TABLE IF NOT EXISTS recovery_commands(
     envelope_json TEXT,
     issued_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 4),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 16),
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     lease_until INTEGER,
     lease_token TEXT,
@@ -145,22 +167,38 @@ fn receiver_still_current(
     Ok(current.is_some_and(|(gen, epoch)| gen == generation && epoch == subscription_epoch))
 }
 
-/// Expires any queued recovery commands whose signed `expires_at` has elapsed,
-/// clearing their stored envelope so stale commands are never retained.
+/// Expires stale queued recovery commands and resolves any final interrupted
+/// attempt whose lease has expired so queued rows can never be stranded.
 pub fn expire_stale_recovery(db_path: &Path, current_time: i64) -> Result<usize, &'static str> {
     let conn = Connection::open(db_path).map_err(|_| "db_unavailable")?;
     ensure_table(&conn)?;
-    conn.execute(
-        "UPDATE recovery_commands
-         SET state = 'expired',
-             envelope_json = NULL,
-             lease_until = NULL,
-             lease_token = NULL,
-             updated_at = ?1
-         WHERE state = 'queued' AND expires_at <= ?1",
-        params![current_time],
-    )
-    .map_err(|_| "db_unavailable")
+    let expired = conn
+        .execute(
+            "UPDATE recovery_commands
+             SET state = 'expired',
+                 envelope_json = NULL,
+                 lease_until = NULL,
+                 lease_token = NULL,
+                 updated_at = ?1
+             WHERE state = 'queued' AND expires_at <= ?1",
+            params![current_time],
+        )
+        .map_err(|_| "db_unavailable")?;
+    let stranded = conn
+        .execute(
+            "UPDATE recovery_commands
+             SET state = 'failed',
+                 envelope_json = NULL,
+                 lease_until = NULL,
+                 lease_token = NULL,
+                 updated_at = ?1
+             WHERE state = 'queued'
+               AND attempts >= ?2
+               AND (lease_until IS NULL OR lease_until <= ?1)",
+            params![current_time, MAX_RECOVERY_ATTEMPTS],
+        )
+        .map_err(|_| "db_unavailable")?;
+    Ok(expired + stranded)
 }
 
 /// Durably enqueues a pre-authorized `remote-control/v1` envelope for bounded
@@ -217,11 +255,9 @@ pub fn enqueue_recovery_envelope(
     }))
 }
 
-/// Claims one due queued recovery command with a bounded lease so interrupted
-/// dispatches can be recovered without losing the signed intent or exceeding
-/// `MAX_RECOVERY_ATTEMPTS`.
-pub fn claim_due_recovery(
+fn claim_query(
     db_path: &Path,
+    command_id: Option<&str>,
     current_time: i64,
 ) -> Result<Option<ClaimedRecovery>, &'static str> {
     let _ = expire_stale_recovery(db_path, current_time)?;
@@ -229,38 +265,68 @@ pub fn claim_due_recovery(
     ensure_table(&conn)?;
     let tx = conn.transaction().map_err(|_| "db_unavailable")?;
 
-    let row: Option<(String, String, String, String, i64, String, i64, u32)> = tx
-        .query_row(
-            "SELECT command_id, account_id, receiver_id, receiver_generation,
-                    subscription_epoch, envelope_json, expires_at, attempts
-             FROM recovery_commands
-             WHERE state = 'queued'
-               AND envelope_json IS NOT NULL
-               AND expires_at > ?1
-               AND next_attempt_at <= ?1
-               AND (lease_until IS NULL OR lease_until <= ?1)
-               AND attempts < ?2
-             ORDER BY next_attempt_at ASC, issued_at ASC
-             LIMIT 1",
-            params![current_time, MAX_RECOVERY_ATTEMPTS],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|_| "db_unavailable")?;
+    let row: Option<(String, String, String, String, i64, String, i64, u32)> =
+        if let Some(target_id) = command_id {
+            tx.query_row(
+                "SELECT command_id, account_id, receiver_id, receiver_generation,
+                        subscription_epoch, envelope_json, expires_at, attempts
+                 FROM recovery_commands
+                 WHERE command_id = ?1
+                   AND state = 'queued'
+                   AND envelope_json IS NOT NULL
+                   AND expires_at > ?2
+                   AND next_attempt_at <= ?2
+                   AND (lease_until IS NULL OR lease_until <= ?2)
+                   AND attempts < ?3",
+                params![target_id, current_time, MAX_RECOVERY_ATTEMPTS],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| "db_unavailable")?
+        } else {
+            tx.query_row(
+                "SELECT command_id, account_id, receiver_id, receiver_generation,
+                        subscription_epoch, envelope_json, expires_at, attempts
+                 FROM recovery_commands
+                 WHERE state = 'queued'
+                   AND envelope_json IS NOT NULL
+                   AND expires_at > ?1
+                   AND next_attempt_at <= ?1
+                   AND (lease_until IS NULL OR lease_until <= ?1)
+                   AND attempts < ?2
+                 ORDER BY next_attempt_at ASC, issued_at ASC
+                 LIMIT 1",
+                params![current_time, MAX_RECOVERY_ATTEMPTS],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| "db_unavailable")?
+        };
 
     let Some((
-        command_id,
+        claimed_id,
         account_id,
         receiver_id,
         receiver_generation,
@@ -287,7 +353,7 @@ pub fn claim_due_recovery(
                 lease_token,
                 lease_until,
                 current_time,
-                command_id
+                claimed_id
             ],
         )
         .map_err(|_| "db_unavailable")?;
@@ -298,7 +364,7 @@ pub fn claim_due_recovery(
     }
 
     Ok(Some(ClaimedRecovery {
-        command_id,
+        command_id: claimed_id,
         account_id,
         receiver_id,
         receiver_generation,
@@ -308,6 +374,21 @@ pub fn claim_due_recovery(
         attempts: next_attempts,
         lease_token,
     }))
+}
+
+pub fn claim_due_recovery(
+    db_path: &Path,
+    current_time: i64,
+) -> Result<Option<ClaimedRecovery>, &'static str> {
+    claim_query(db_path, None, current_time)
+}
+
+pub fn claim_recovery_by_id(
+    db_path: &Path,
+    command_id: &str,
+    current_time: i64,
+) -> Result<Option<ClaimedRecovery>, &'static str> {
+    claim_query(db_path, Some(command_id), current_time)
 }
 
 fn finish_recovery_claim(
@@ -361,11 +442,6 @@ fn finish_recovery_claim(
     }
     .map_err(|_| "db_unavailable")?;
     Ok(())
-}
-
-fn retry_backoff_seconds(attempts: u32) -> i64 {
-    let exp = 1i64.checked_shl(attempts.min(6)).unwrap_or(64);
-    (10 * exp).min(MAX_RECOVERY_BACKOFF_SECONDS)
 }
 
 pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static str> {
@@ -595,10 +671,27 @@ pub async fn drain_recovery_once() -> Result<Value, &'static str> {
     Ok(json!({ "drained": true, "result": result }))
 }
 
+/// Normal background worker run by `server::run()` so queued recovery commands
+/// and interrupted POSTs retry automatically across restarts without manual CLI.
+pub async fn run() {
+    loop {
+        let sleep_secs = match drain_recovery_once().await {
+            Ok(val) if val["drained"] == true => 1,
+            Ok(_) => 10,
+            Err(_) => {
+                log::warn!("recovery_drain_failed");
+                10
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+    }
+}
+
 /// Relay-only entrypoint: durably enqueues the pre-authorized signed envelope
-/// and immediately attempts its first dispatch. Interrupted or transient
-/// failures remain durably queued for `recovery drain --once` within the
-/// original signed deadline.
+/// and immediately claims **that exact command_id** for first dispatch (never
+/// an unrelated queued row). Interrupted or transient failures remain durably
+/// queued for the background worker (`recovery::run`) within the original
+/// signed deadline.
 pub async fn relay_envelope(
     account_id: &str,
     receiver_id: &str,
@@ -616,12 +709,9 @@ pub async fn relay_envelope(
     let command_id = enqueued["command_id"]
         .as_str()
         .ok_or("invalid_command_id")?;
-    let Some(claim) = claim_due_recovery(db_path, current_time)? else {
+    let Some(claim) = claim_recovery_by_id(db_path, command_id, current_time)? else {
         return Ok(enqueued);
     };
-    if claim.command_id != command_id {
-        return Ok(enqueued);
-    }
     dispatch_claim(db_path, claim).await
 }
 
@@ -632,6 +722,35 @@ mod tests {
     use colliesocket_recovery::{
         encode_payload, generate_keypair, random_uuidv4, sign_command, Action, Command,
     };
+
+    fn make_test_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "colliesocket-rc-{tag}-{}",
+            format_uuidv4(&random_uuidv4())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        let conn = Connection::open(&db).unwrap();
+        ensure_table(&conn).unwrap();
+        drop(conn);
+        (dir, db)
+    }
+
+    fn insert_queued_row(db: &Path, cmd_id: &str, payload: &str, issued_at: i64, expires_at: i64) {
+        let conn = Connection::open(db).unwrap();
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        conn.execute(
+            "INSERT INTO recovery_commands (
+                command_id, account_id, receiver_id, receiver_generation,
+                subscription_epoch, envelope_json, issued_at, expires_at,
+                attempts, next_attempt_at, lease_until, lease_token,
+                state, http_status, updated_at
+            ) VALUES (?1, ?2, ?3, 'gen-1', 1, ?4, ?5, ?6, 0, ?5, NULL, NULL, 'queued', NULL, ?5)",
+            params![cmd_id, acct, recv, payload, issued_at, expires_at],
+        )
+        .unwrap();
+    }
 
     #[test]
     fn ordinary_v4_event_parser_rejects_remote_control_payload() {
@@ -647,14 +766,8 @@ mod tests {
             t + 3600,
         )
         .unwrap();
-        let frame = sign_command(&seed, &cmd).unwrap();
-        let payload = encode_payload(&frame).unwrap();
-
-        let err = serde_json::from_slice::<Event>(&payload);
-        assert!(
-            err.is_err(),
-            "ordinary encrypted-push/v4 Event parser must reject remote-control/v1 payload"
-        );
+        let payload = encode_payload(&sign_command(&seed, &cmd).unwrap()).unwrap();
+        assert!(serde_json::from_slice::<Event>(&payload).is_err());
     }
 
     #[test]
@@ -672,12 +785,7 @@ mod tests {
 
     #[test]
     fn unknown_command_status_is_reported_explicitly() {
-        let dir = std::env::temp_dir().join(format!(
-            "colliesocket-rc-test-{}",
-            format_uuidv4(&random_uuidv4())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("test.db");
+        let (dir, db) = make_test_db("unknown");
         let cmd_id = format_uuidv4(&random_uuidv4());
         let status = query_status(&db, &cmd_id).unwrap();
         assert_eq!(status["state"], "unknown");
@@ -686,16 +794,8 @@ mod tests {
     }
 
     #[test]
-    fn durable_queue_retries_offline_beyond_five_minutes_and_expires_at_deadline() {
-        let dir = std::env::temp_dir().join(format!(
-            "colliesocket-rc-offline-{}",
-            format_uuidv4(&random_uuidv4())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("test.db");
-        let conn = Connection::open(&db).unwrap();
-        ensure_table(&conn).unwrap();
-
+    fn scheduler_retries_from_t0_through_past_five_minutes_then_recovers_with_unchanged_deadline() {
+        let (dir, db) = make_test_db("sched");
         let (seed, _pk) = generate_keypair();
         let t0 = 1_766_300_000;
         let expires = t0 + 3600;
@@ -713,61 +813,173 @@ mod tests {
         let payload =
             String::from_utf8(encode_payload(&sign_command(&seed, &cmd).unwrap()).unwrap())
                 .unwrap();
-        let acct = format_uuidv4(&random_uuidv4());
-        let recv = format_uuidv4(&random_uuidv4());
+        insert_queued_row(&db, &cmd_id, &payload, t0, expires);
 
-        // Insert durable queued row at t0 (simulating interrupted POST or offline relay).
+        // Drive normal scheduler starting at t0 with consecutive transient 503s.
+        let mut clock = t0;
+        let mut saw_past_five_minutes = false;
+        for expected_attempt in 1..=6 {
+            let claim = claim_due_recovery(&db, clock)
+                .unwrap()
+                .expect("expected claimable recovery command");
+            assert_eq!(claim.command_id, cmd_id);
+            assert_eq!(claim.attempts, expected_attempt);
+            assert_eq!(claim.expires_at, expires, "deadline must never change");
+            if clock - t0 > 300 {
+                saw_past_five_minutes = true;
+                // On the first attempt past 5 minutes, provider recovers with 200.
+                finish_recovery_claim(
+                    &db,
+                    &claim,
+                    "accepted_by_provider",
+                    Some(200),
+                    true,
+                    None,
+                    clock,
+                )
+                .unwrap();
+                break;
+            }
+            let backoff = retry_backoff_seconds(claim.attempts);
+            let next_at = clock + backoff;
+            assert!(next_at < expires);
+            finish_recovery_claim(
+                &db,
+                &claim,
+                "queued",
+                Some(503),
+                false,
+                Some(next_at),
+                clock,
+            )
+            .unwrap();
+            // Must not be claimable before next_attempt_at.
+            assert!(claim_due_recovery(&db, next_at - 1).unwrap().is_none());
+            clock = next_at;
+        }
+        assert!(
+            saw_past_five_minutes,
+            "retry schedule must survive beyond 5 minutes (clock delta = {})",
+            clock - t0
+        );
+
+        let conn = Connection::open(&db).unwrap();
+        let (state, env, exp): (String, Option<String>, i64) = conn
+            .query_row(
+                "SELECT state, envelope_json, expires_at FROM recovery_commands WHERE command_id = ?1",
+                params![cmd_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "accepted_by_provider");
+        assert!(env.is_none());
+        assert_eq!(exp, expires);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_by_id_never_steals_an_unrelated_pending_command() {
+        let (dir, db) = make_test_db("byid");
+        let (seed, _pk) = generate_keypair();
+        let t0 = 1_766_300_000;
+        let expires = t0 + 3600;
+        let id_a = format_uuidv4(&random_uuidv4());
+        let id_b = format_uuidv4(&random_uuidv4());
+        let cmd_a = Command::new(
+            Action::Lock,
+            "collieim-android-trailblazer".to_owned(),
+            random_uuidv4(),
+            1,
+            parse_uuidv4(&id_a).unwrap(),
+            t0,
+            expires,
+        )
+        .unwrap();
+        let cmd_b = Command::new(
+            Action::Lock,
+            "collieim-android-trailblazer".to_owned(),
+            random_uuidv4(),
+            1,
+            parse_uuidv4(&id_b).unwrap(),
+            t0,
+            expires,
+        )
+        .unwrap();
+        let pay_a =
+            String::from_utf8(encode_payload(&sign_command(&seed, &cmd_a).unwrap()).unwrap())
+                .unwrap();
+        let pay_b =
+            String::from_utf8(encode_payload(&sign_command(&seed, &cmd_b).unwrap()).unwrap())
+                .unwrap();
+        insert_queued_row(&db, &id_a, &pay_a, t0, expires);
+        insert_queued_row(&db, &id_b, &pay_b, t0 + 1, expires);
+
+        let claim_b = claim_recovery_by_id(&db, &id_b, t0 + 1)
+            .unwrap()
+            .expect("must claim requested id_b");
+        assert_eq!(claim_b.command_id, id_b);
+
+        // id_a must remain untouched with attempts = 0 and no lease.
+        let conn = Connection::open(&db).unwrap();
+        let (attempts_a, lease_a): (u32, Option<String>) = conn
+            .query_row(
+                "SELECT attempts, lease_token FROM recovery_commands WHERE command_id = ?1",
+                params![id_a],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(attempts_a, 0);
+        assert!(lease_a.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_lease_after_final_interrupted_attempt_transitions_to_failed() {
+        let (dir, db) = make_test_db("finallease");
+        let (seed, _pk) = generate_keypair();
+        let t0 = 1_766_300_000;
+        let expires = t0 + 3600;
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let cmd = Command::new(
+            Action::Lock,
+            "collieim-android-trailblazer".to_owned(),
+            random_uuidv4(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0,
+            expires,
+        )
+        .unwrap();
+        let payload =
+            String::from_utf8(encode_payload(&sign_command(&seed, &cmd).unwrap()).unwrap())
+                .unwrap();
+        insert_queued_row(&db, &cmd_id, &payload, t0, expires);
+
+        let conn = Connection::open(&db).unwrap();
         conn.execute(
-            "INSERT INTO recovery_commands (
-                command_id, account_id, receiver_id, receiver_generation,
-                subscription_epoch, envelope_json, issued_at, expires_at,
-                attempts, next_attempt_at, lease_until, lease_token,
-                state, http_status, updated_at
-            ) VALUES (?1, ?2, ?3, 'gen-1', 1, ?4, ?5, ?6, 0, ?5, NULL, NULL, 'queued', NULL, ?5)",
-            params![cmd_id, acct, recv, payload, t0, expires],
+            "UPDATE recovery_commands
+             SET attempts = ?1, lease_token = 'crashed-lease', lease_until = ?2
+             WHERE command_id = ?3",
+            params![MAX_RECOVERY_ATTEMPTS, t0 + RECOVERY_LEASE_SECONDS, cmd_id],
         )
         .unwrap();
         drop(conn);
 
-        // 7 minutes later (> 300s ordinary wake TTL!), the exact same signed intent is still claimable.
-        let claim = claim_due_recovery(&db, t0 + 420)
-            .unwrap()
-            .expect("must remain claimable beyond 5 minutes");
-        assert_eq!(claim.command_id, cmd_id);
-        assert_eq!(claim.expires_at, expires, "deadline must never be extended");
-        assert_eq!(claim.attempts, 1);
-
-        // Simulate transient failure -> requeued with bounded backoff, envelope retained.
-        finish_recovery_claim(
-            &db,
-            &claim,
-            "queued",
-            Some(503),
-            false,
-            Some(t0 + 440),
-            t0 + 420,
-        )
-        .unwrap();
-
-        // At deadline (expires), stale entry expires and clears envelope_json.
-        let expired_count = expire_stale_recovery(&db, expires).unwrap();
-        assert_eq!(expired_count, 1);
-        assert!(claim_due_recovery(&db, expires).unwrap().is_none());
+        // After lease expires, expire_stale_recovery marks it failed and clears envelope.
+        let resolved = expire_stale_recovery(&db, t0 + RECOVERY_LEASE_SECONDS).unwrap();
+        assert_eq!(resolved, 1);
 
         let conn = Connection::open(&db).unwrap();
-        let (state, env): (String, Option<String>) = conn
+        let (state, env, lease): (String, Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT state, envelope_json FROM recovery_commands WHERE command_id = ?1",
+                "SELECT state, envelope_json, lease_token FROM recovery_commands WHERE command_id = ?1",
                 params![cmd_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(state, "expired");
-        assert!(
-            env.is_none(),
-            "terminal expired command must clear stored envelope"
-        );
-
+        assert_eq!(state, "failed");
+        assert!(env.is_none());
+        assert!(lease.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

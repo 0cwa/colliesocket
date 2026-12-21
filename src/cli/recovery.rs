@@ -23,7 +23,10 @@ pub enum RecoveryCommand {
         #[arg(long, value_name = "BASE64URL", conflicts_with = "key_file")]
         public_key: Option<String>,
     },
-    /// Sign a remote-control/v1 command locally. Never transmits anything.
+    /// Sign a remote-control/v1 command locally for offline testing only.
+    /// Production owner signing must use the trusted controller with receipt
+    /// verification, protected key custody, fresh local authentication, and
+    /// explicit target/action/deadline preview.
     Sign {
         #[arg(long, value_name = "FILE")]
         key_file: PathBuf,
@@ -39,6 +42,9 @@ pub enum RecoveryCommand {
         ttl_seconds: i64,
         #[arg(long)]
         command_id: Option<String>,
+        /// Required acknowledgement that raw CLI signing bypasses the trusted controller flow.
+        #[arg(long)]
+        unsafe_offline_test_only: bool,
         /// Required explicit confirmation matching installation_id when action is erase.
         #[arg(long)]
         confirm_erase: Option<String>,
@@ -125,8 +131,12 @@ pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
             generation,
             ttl_seconds,
             command_id,
+            unsafe_offline_test_only,
             confirm_erase,
         } => {
+            if !unsafe_offline_test_only {
+                return Err("use_trusted_controller_or_pass_unsafe_offline_test_only");
+            }
             let parsed_action = match action.as_str() {
                 "lock" => Action::Lock,
                 "erase" => {

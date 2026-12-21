@@ -35,6 +35,7 @@ pub async fn run() -> Result<(), &'static str> {
         result=web::launch()=>result,
         _=connections::run()=>Err("state_unavailable"),
         _=crate::push::run()=>Err("state_unavailable"),
+        _=crate::recovery::run()=>Err("state_unavailable"),
         _=reap_pairings()=>Err("state_unavailable"),
     }
 }
