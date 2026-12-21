@@ -103,8 +103,8 @@ pub fn build_rocket() -> rocket::Rocket<rocket::Build> {
 
 // Local operator check only. Do not proxy this route to phones.
 #[get("/local/recovery-ready")]
-fn recovery_ready() -> &'static str {
-    "remote-control/v1"
+fn recovery_ready(instance: &rocket::State<String>) -> &str {
+    instance.inner().as_str()
 }
 
 pub fn build_recovery_rocket() -> rocket::Rocket<rocket::Build> {
@@ -120,7 +120,7 @@ pub async fn launch_recovery() -> Result<(), &'static str> {
         std::future::pending::<()>().await;
         return Ok(());
     };
-    if port == 0 {
+    if port == 0 || (config::should_start_webserver() && port == config::get_port()) {
         return Err("invalid_recovery_port");
     }
     let figment = rocket::Config::figment()
@@ -128,6 +128,7 @@ pub async fn launch_recovery() -> Result<(), &'static str> {
         .merge(("port", port))
         .merge(("log_level", "off"));
     build_recovery_rocket()
+        .manage(recovery::register_listener(Path::new(config::get_db()))?)
         .configure(figment)
         .launch()
         .await

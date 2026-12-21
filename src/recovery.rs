@@ -46,6 +46,10 @@ pub fn retry_backoff_seconds(attempts: u32) -> i64 {
 }
 
 pub const RECOVERY_TABLE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS recovery_listener(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    instance TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS recovery_grants(
     account_id TEXT NOT NULL,
     receiver_id TEXT NOT NULL,
@@ -2235,8 +2239,37 @@ pub async fn run() {
     }
 }
 
+/// Public instance label, never a credential. A different database on the
+/// configured port must not make this relay report that it can deliver.
+pub(crate) fn register_listener(db: &Path) -> Result<String, &'static str> {
+    let id = format_uuidv4(&random_uuidv4());
+    open_store(db)?
+        .connection()
+        .execute(
+            "INSERT OR REPLACE INTO recovery_listener(id,instance) VALUES(1,?1)",
+            [&id],
+        )
+        .map_err(|_| "db_unavailable")?;
+    Ok(id)
+}
+
+fn listener_instance(db: &Path) -> Option<String> {
+    open_store(db)
+        .ok()?
+        .connection()
+        .query_row(
+            "SELECT instance FROM recovery_listener WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
 pub async fn listener_available() -> bool {
     let Some(port) = config::get_recovery_port() else {
+        return false;
+    };
+    let Some(expected) = listener_instance(Path::new(config::get_db())) else {
         return false;
     };
     let Ok(client) = reqwest::Client::builder()
@@ -2255,11 +2288,8 @@ pub async fn listener_available() -> bool {
         return false;
     };
     response.status().is_success()
-        && response.content_length() == Some(17)
-        && response
-            .text()
-            .await
-            .is_ok_and(|text| text == "remote-control/v1")
+        && response.content_length() == Some(expected.len() as u64)
+        && response.text().await.is_ok_and(|text| text == expected)
 }
 
 pub async fn relay_envelope(
@@ -2366,6 +2396,17 @@ mod tests {
             params![account_id, receiver_id, epoch, sub_json, generation],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn local_listener_identity_is_per_database_and_per_start() {
+        let (dir, db) = make_test_db("listener");
+        let other = dir.join("second.db");
+        let id = register_listener(&db).unwrap();
+        assert_eq!(listener_instance(&db), Some(id.clone()));
+        assert_ne!(register_listener(&other).unwrap(), id);
+        assert_ne!(register_listener(&db).unwrap(), id);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
