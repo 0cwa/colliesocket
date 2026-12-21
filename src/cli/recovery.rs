@@ -29,6 +29,34 @@ pub enum RecoveryCommand {
         #[arg(long)]
         receiver_id: String,
     },
+    /// Authenticate an unlinked device's reconnect check for pending erase-only commands.
+    CheckPending {
+        #[arg(long)]
+        account_id: String,
+        #[arg(long)]
+        receiver_id: String,
+        #[arg(long)]
+        installation_id: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        nonce: String,
+        #[arg(long)]
+        device_signature: String,
+    },
+    /// Record an authenticated device acknowledgment for a recovery command.
+    Ack {
+        #[arg(long)]
+        command_id: String,
+        #[arg(long)]
+        installation_id: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        outcome: String,
+        #[arg(long)]
+        device_signature: String,
+    },
     /// Best-effort cancellation of a pending command on the relay.
     Cancel {
         #[arg(long)]
@@ -95,6 +123,37 @@ pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
             std::path::Path::new(crate::config::get_db()),
             account_id,
             receiver_id,
+            crate::push::now(),
+        ),
+        RecoveryCommand::CheckPending {
+            account_id,
+            receiver_id,
+            installation_id,
+            generation,
+            nonce,
+            device_signature,
+        } => crate::recovery::device_check_pending(
+            std::path::Path::new(crate::config::get_db()),
+            account_id,
+            receiver_id,
+            installation_id,
+            *generation,
+            nonce,
+            device_signature,
+        ),
+        RecoveryCommand::Ack {
+            command_id,
+            installation_id,
+            generation,
+            outcome,
+            device_signature,
+        } => crate::recovery::device_ack_command(
+            std::path::Path::new(crate::config::get_db()),
+            command_id,
+            installation_id,
+            *generation,
+            outcome,
+            device_signature,
             crate::push::now(),
         ),
         RecoveryCommand::Cancel { command_id } => crate::recovery::cancel_recovery_command(

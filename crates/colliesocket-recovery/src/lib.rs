@@ -7,6 +7,9 @@ use std::fmt;
 
 pub const PROTOCOL_DISCRIMINANT: &str = "remote-control/v1";
 pub const MAGIC: &[u8; 16] = b"COLLIESOCKET-RC\x01";
+pub const RECEIPT_MAGIC: &[u8; 24] = b"COLLIESOCKET-RC-RCPT\x00\x00\x00\x01";
+pub const CHECK_MAGIC: &[u8; 24] = b"COLLIESOCKET-RC-CHEK\x00\x00\x00\x01";
+pub const ACK_MAGIC: &[u8; 24] = b"COLLIESOCKET-RC-ACK\x00\x00\x00\x00\x01";
 pub const VERSION: u8 = 1;
 pub const PURPOSE: &str = "owner-recovery";
 pub const MAX_LIFETIME_SECONDS: i64 = 86_400;
@@ -687,6 +690,94 @@ pub fn verify_payload(
     }
     cmd.validate_time(now)?;
     Ok(cmd)
+}
+
+/// Canonical domain-separated transcript for device-signed opt-in receipt.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_receipt_transcript(
+    account_id: &[u8; 16],
+    receiver_id: &[u8; 16],
+    product: &str,
+    installation_id: &[u8; 16],
+    enrollment_generation: u64,
+    controller_pubkey: &[u8; PUBLIC_KEY_BYTES],
+    erase_allowed: bool,
+    erase_after_unlink_consented: bool,
+    reachability: &str,
+) -> Result<Vec<u8>, RecoveryError> {
+    if !is_valid_product(product) || enrollment_generation < 1 {
+        return Err(RecoveryError::InvalidProduct);
+    }
+    let mut out = Vec::with_capacity(160);
+    out.extend_from_slice(RECEIPT_MAGIC);
+    out.extend_from_slice(account_id);
+    out.extend_from_slice(receiver_id);
+    out.extend_from_slice(&(product.len() as u16).to_be_bytes());
+    out.extend_from_slice(product.as_bytes());
+    out.extend_from_slice(installation_id);
+    out.extend_from_slice(&enrollment_generation.to_be_bytes());
+    out.extend_from_slice(controller_pubkey);
+    out.push(u8::from(erase_allowed));
+    out.push(u8::from(erase_after_unlink_consented));
+    out.extend_from_slice(&(reachability.len() as u16).to_be_bytes());
+    out.extend_from_slice(reachability.as_bytes());
+    Ok(out)
+}
+
+pub fn encode_check_transcript(
+    account_id: &[u8; 16],
+    receiver_id: &[u8; 16],
+    installation_id: &[u8; 16],
+    enrollment_generation: u64,
+    nonce: &[u8; 16],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(CHECK_MAGIC);
+    out.extend_from_slice(account_id);
+    out.extend_from_slice(receiver_id);
+    out.extend_from_slice(installation_id);
+    out.extend_from_slice(&enrollment_generation.to_be_bytes());
+    out.extend_from_slice(nonce);
+    out
+}
+
+pub fn encode_ack_transcript(
+    command_id: &[u8; 16],
+    installation_id: &[u8; 16],
+    enrollment_generation: u64,
+    outcome: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(80);
+    out.extend_from_slice(ACK_MAGIC);
+    out.extend_from_slice(command_id);
+    out.extend_from_slice(installation_id);
+    out.extend_from_slice(&enrollment_generation.to_be_bytes());
+    out.extend_from_slice(&(outcome.len() as u16).to_be_bytes());
+    out.extend_from_slice(outcome.as_bytes());
+    out
+}
+
+pub fn sign_bytes(
+    seed: &[u8; SEED_BYTES],
+    msg: &[u8],
+) -> Result<[u8; SIGNATURE_BYTES], RecoveryError> {
+    let s = Seed::from_slice(seed).map_err(|_| RecoveryError::InvalidSignature)?;
+    let kp = KeyPair::from_seed(s);
+    let sig = kp.sk.sign(msg, None);
+    let mut out = [0u8; SIGNATURE_BYTES];
+    out.copy_from_slice(sig.as_ref());
+    Ok(out)
+}
+
+pub fn verify_bytes(
+    pubkey: &[u8; PUBLIC_KEY_BYTES],
+    msg: &[u8],
+    sig_bytes: &[u8; SIGNATURE_BYTES],
+) -> Result<(), RecoveryError> {
+    let pk = PublicKey::from_slice(pubkey).map_err(|_| RecoveryError::InvalidSignature)?;
+    let sig = Signature::from_slice(sig_bytes).map_err(|_| RecoveryError::InvalidSignature)?;
+    pk.verify(msg, &sig)
+        .map_err(|_| RecoveryError::InvalidSignature)
 }
 
 #[cfg(test)]

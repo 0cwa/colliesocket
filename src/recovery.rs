@@ -17,8 +17,10 @@ use crate::push::{encrypt_recovery_payload, now};
 use crate::push_store::{PushStore, Subscription};
 use crate::utils::post_allowed;
 use colliesocket_recovery::{
-    b64url_decode_canonical, format_uuidv4, parse_uuidv4, random_uuidv4, strip_validated_padding,
-    verify_payload, Action, DeliveryMode, MAX_LIFETIME_SECONDS, PUBLIC_KEY_BYTES,
+    b64url_decode_canonical, encode_ack_transcript, encode_check_transcript,
+    encode_receipt_transcript, format_uuidv4, parse_uuidv4, random_uuidv4, strip_validated_padding,
+    verify_bytes, verify_payload, Action, DeliveryMode, MAX_LIFETIME_SECONDS, PUBLIC_KEY_BYTES,
+    SIGNATURE_BYTES,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS recovery_grants(
     installation_id TEXT NOT NULL,
     enrollment_generation INTEGER NOT NULL CHECK(enrollment_generation >= 1),
     controller_public_key TEXT NOT NULL,
+    device_public_key TEXT NOT NULL DEFAULT '',
     erase_allowed INTEGER NOT NULL DEFAULT 0 CHECK(erase_allowed IN (0, 1)),
     erase_after_unlink_consented INTEGER NOT NULL DEFAULT 0 CHECK(erase_after_unlink_consented IN (0, 1)),
     link_state TEXT NOT NULL DEFAULT 'linked' CHECK(link_state IN ('linked', 'unlinked')),
@@ -82,6 +85,7 @@ CREATE TABLE IF NOT EXISTS recovery_commands(
     state TEXT NOT NULL CHECK(state IN (
         'queued',
         'accepted_by_provider',
+        'acked',
         'expired',
         'provider_rejected',
         'gone',
@@ -143,6 +147,11 @@ fn parse_pk(pk_b64: &str) -> Result<[u8; PUBLIC_KEY_BYTES], &'static str> {
     bytes.try_into().map_err(|_| "invalid_public_key")
 }
 
+fn parse_sig(sig_b64: &str) -> Result<[u8; SIGNATURE_BYTES], &'static str> {
+    let bytes = b64url_decode_canonical(sig_b64).map_err(|_| "invalid_signature")?;
+    bytes.try_into().map_err(|_| "invalid_signature")
+}
+
 /// Records or rotates a separate verified `remote-control/v1` recovery opt-in
 /// receipt bound to an active `encrypted_v4` route.
 ///
@@ -159,6 +168,7 @@ pub fn confirm_recovery_grant(
     installation_id: &str,
     enrollment_generation: u64,
     controller_public_key: &str,
+    device_public_key: &str,
     erase_allowed: bool,
     erase_after_unlink_consented: bool,
     reachability: &str,
@@ -175,6 +185,7 @@ pub fn confirm_recovery_grant(
         return Err("invalid_reachability");
     }
     let _ = parse_pk(controller_public_key)?;
+    let _ = parse_pk(device_public_key)?;
     if erase_after_unlink_consented && !erase_allowed {
         return Err("unlink_consent_requires_erase");
     }
@@ -248,9 +259,9 @@ pub fn confirm_recovery_grant(
         "INSERT INTO recovery_grants (
             account_id, receiver_id, receiver_generation, subscription_epoch,
             grant_revision, product, installation_id, enrollment_generation,
-            controller_public_key, erase_allowed, erase_after_unlink_consented,
-            link_state, scope, reachability, confirmed_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'linked', ?12, ?13, ?14)
+            controller_public_key, device_public_key, erase_allowed,
+            erase_after_unlink_consented, link_state, scope, reachability, confirmed_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'linked', ?13, ?14, ?15)
         ON CONFLICT(account_id, receiver_id) DO UPDATE SET
             receiver_generation = excluded.receiver_generation,
             subscription_epoch = excluded.subscription_epoch,
@@ -259,6 +270,7 @@ pub fn confirm_recovery_grant(
             installation_id = excluded.installation_id,
             enrollment_generation = excluded.enrollment_generation,
             controller_public_key = excluded.controller_public_key,
+            device_public_key = excluded.device_public_key,
             erase_allowed = excluded.erase_allowed,
             erase_after_unlink_consented = excluded.erase_after_unlink_consented,
             link_state = 'linked',
@@ -275,6 +287,7 @@ pub fn confirm_recovery_grant(
             installation_id,
             enrollment_generation as i64,
             controller_public_key,
+            device_public_key,
             i64::from(erase_allowed),
             i64::from(erase_after_unlink_consented),
             scope,
@@ -343,6 +356,14 @@ pub fn confirm_recovery_receipt_json(
         .get("controller_public_key")
         .and_then(Value::as_str)
         .ok_or("invalid_receipt")?;
+    let device_public_key = map
+        .get("device_public_key")
+        .and_then(Value::as_str)
+        .ok_or("device_key_required")?;
+    let device_signature = map
+        .get("device_signature")
+        .and_then(Value::as_str)
+        .ok_or("device_signature_required")?;
     let erase_allowed = map
         .get("erase_allowed")
         .and_then(Value::as_bool)
@@ -363,6 +384,27 @@ pub fn confirm_recovery_receipt_json(
         return Err("capability_missing");
     }
 
+    // Authenticate the phone enrollment receipt itself — never trust bare booleans.
+    let acct_b = parse_uuidv4(account_id).map_err(|e| e.code())?;
+    let recv_b = parse_uuidv4(receiver_id).map_err(|e| e.code())?;
+    let inst_b = parse_uuidv4(installation_id).map_err(|e| e.code())?;
+    let ctrl_pk = parse_pk(controller_public_key)?;
+    let dev_pk = parse_pk(device_public_key)?;
+    let dev_sig = parse_sig(device_signature)?;
+    let transcript = encode_receipt_transcript(
+        &acct_b,
+        &recv_b,
+        product,
+        &inst_b,
+        enrollment_generation,
+        &ctrl_pk,
+        erase_allowed,
+        erase_after_unlink_consented,
+        reachability,
+    )
+    .map_err(|e| e.code())?;
+    verify_bytes(&dev_pk, &transcript, &dev_sig).map_err(|_| "invalid_device_signature")?;
+
     let grant_revision = confirm_recovery_grant(
         db_path,
         account_id,
@@ -371,6 +413,7 @@ pub fn confirm_recovery_receipt_json(
         installation_id,
         enrollment_generation,
         controller_public_key,
+        device_public_key,
         erase_allowed,
         erase_after_unlink_consented,
         reachability,
@@ -538,6 +581,159 @@ pub fn revoke_recovery_grant(
         "receiver_id": receiver_id,
         "grant_revoked": deleted > 0,
         "invalidated_pending_commands": invalidated,
+    }))
+}
+
+/// Independent authenticated device reconnect check. Works EVEN AFTER the
+/// messaging route (`push_receivers` / `connections`) has been completely
+/// removed and even after a push provider `2xx` already happened (so durable
+/// `until_reconnect` erase intents remain fetchable). Never restores any
+/// messaging credentials or ordinary notifications.
+#[allow(clippy::too_many_arguments)]
+pub fn device_check_pending(
+    db_path: &Path,
+    account_id: &str,
+    receiver_id: &str,
+    installation_id: &str,
+    enrollment_generation: u64,
+    nonce_b64: &str,
+    device_signature_b64: &str,
+) -> Result<Value, &'static str> {
+    let acct_b = parse_uuidv4(account_id).map_err(|e| e.code())?;
+    let recv_b = parse_uuidv4(receiver_id).map_err(|e| e.code())?;
+    let inst_b = parse_uuidv4(installation_id).map_err(|e| e.code())?;
+    let nonce_vec = b64url_decode_canonical(nonce_b64).map_err(|_| "invalid_nonce")?;
+    let nonce: [u8; 16] = nonce_vec.try_into().map_err(|_| "invalid_nonce")?;
+    let sig = parse_sig(device_signature_b64)?;
+
+    let store = open_store(db_path)?;
+    let conn = store.connection();
+    let grant: Option<(String, String, i64, i64)> = conn
+        .query_row(
+            "SELECT device_public_key, installation_id, enrollment_generation, grant_revision
+             FROM recovery_grants
+             WHERE account_id = ?1 AND receiver_id = ?2",
+            params![account_id, receiver_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    let Some((dev_pk_b64, stored_install, stored_gen, grant_rev)) = grant else {
+        return Ok(json!({ "pending": false, "reason": "no_active_grant" }));
+    };
+    if stored_install != installation_id || stored_gen as u64 != enrollment_generation {
+        return Err("installation_or_generation_mismatch");
+    }
+    let dev_pk = parse_pk(&dev_pk_b64)?;
+    let check_transcript =
+        encode_check_transcript(&acct_b, &recv_b, &inst_b, enrollment_generation, &nonce);
+    verify_bytes(&dev_pk, &check_transcript, &sig).map_err(|_| "invalid_device_signature")?;
+
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT command_id, action, envelope_json
+             FROM recovery_commands
+             WHERE account_id = ?1
+               AND receiver_id = ?2
+               AND grant_revision = ?3
+               AND delivery_mode = 1
+               AND action = 'erase'
+               AND state IN ('queued', 'accepted_by_provider')
+               AND envelope_json IS NOT NULL
+             ORDER BY issued_at ASC
+             LIMIT 1",
+            params![account_id, receiver_id, grant_rev],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+
+    match row {
+        Some((command_id, action, envelope_json)) => {
+            let envelope: Value =
+                serde_json::from_str(&envelope_json).map_err(|_| "invalid_envelope")?;
+            Ok(json!({
+                "pending": true,
+                "command_id": command_id,
+                "action": action,
+                "delivery_mode": "until_reconnect",
+                "envelope": envelope,
+                "messaging_access_restored": false,
+            }))
+        }
+        None => Ok(json!({
+            "pending": false,
+            "messaging_access_restored": false,
+        })),
+    }
+}
+
+/// Authenticated device acknowledgment for a fetched/executed command.
+/// Clears the stored envelope and marks the command `acked` so it is never
+/// replayed again.
+pub fn device_ack_command(
+    db_path: &Path,
+    command_id: &str,
+    installation_id: &str,
+    enrollment_generation: u64,
+    outcome: &str,
+    device_signature_b64: &str,
+    current_time: i64,
+) -> Result<Value, &'static str> {
+    let cmd_b = parse_uuidv4(command_id).map_err(|e| e.code())?;
+    let inst_b = parse_uuidv4(installation_id).map_err(|e| e.code())?;
+    let sig = parse_sig(device_signature_b64)?;
+
+    let store = open_store(db_path)?;
+    let conn = store.connection();
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT account_id, receiver_id FROM recovery_commands WHERE command_id = ?1",
+            params![command_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    let Some((account_id, receiver_id)) = row else {
+        return Err("command_not_found");
+    };
+    let grant: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT device_public_key, installation_id, enrollment_generation
+             FROM recovery_grants
+             WHERE account_id = ?1 AND receiver_id = ?2",
+            params![account_id, receiver_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    let Some((dev_pk_b64, stored_install, stored_gen)) = grant else {
+        return Err("grant_not_found");
+    };
+    if stored_install != installation_id || stored_gen as u64 != enrollment_generation {
+        return Err("installation_or_generation_mismatch");
+    }
+    let dev_pk = parse_pk(&dev_pk_b64)?;
+    let ack_transcript = encode_ack_transcript(&cmd_b, &inst_b, enrollment_generation, outcome);
+    verify_bytes(&dev_pk, &ack_transcript, &sig).map_err(|_| "invalid_device_signature")?;
+
+    conn.execute(
+        "UPDATE recovery_commands
+         SET state = 'acked',
+             envelope_json = NULL,
+             lease_token = NULL,
+             lease_until = NULL,
+             updated_at = ?1
+         WHERE command_id = ?2",
+        params![current_time, command_id],
+    )
+    .map_err(|_| "db_unavailable")?;
+
+    Ok(json!({
+        "command_id": command_id,
+        "state": "acked",
+        "outcome": outcome,
+        "device_receipt_verified": true,
     }))
 }
 
@@ -1561,6 +1757,7 @@ mod tests {
         let recv = format_uuidv4(&random_uuidv4());
         let install = format_uuidv4(&random_uuidv4());
         let (_owner_seed, owner_pk) = generate_keypair();
+        let (_dev_seed, dev_pk) = generate_keypair();
         let (wrong_seed, _) = generate_keypair();
         let t0 = 1_766_300_000;
 
@@ -1573,6 +1770,7 @@ mod tests {
             &install,
             1,
             &b64url_encode(&owner_pk),
+            &b64url_encode(&dev_pk),
             true,
             true,
             "armed",
@@ -1607,7 +1805,9 @@ mod tests {
         let install_erase = format_uuidv4(&random_uuidv4());
         let install_lock = format_uuidv4(&random_uuidv4());
         let (seed, pk) = generate_keypair();
+        let (_dev_seed, dev_pk) = generate_keypair();
         let pk_b64 = b64url_encode(&pk);
+        let dev_pk_b64 = b64url_encode(&dev_pk);
         let t0 = 1_766_300_000;
 
         seed_active_v4_route(&db, &acct, &recv_erase, "gen-1", 1);
@@ -1622,6 +1822,7 @@ mod tests {
             &install_erase,
             1,
             &pk_b64,
+            &dev_pk_b64,
             true,
             true,
             "armed",
@@ -1637,6 +1838,7 @@ mod tests {
             &install_lock,
             1,
             &pk_b64,
+            &dev_pk_b64,
             false,
             false,
             "armed",
@@ -1705,6 +1907,8 @@ mod tests {
         let install = format_uuidv4(&random_uuidv4());
         let (seed1, pk1) = generate_keypair();
         let (_seed2, pk2) = generate_keypair();
+        let (_dev_seed, dev_pk) = generate_keypair();
+        let dev_pk_b64 = b64url_encode(&dev_pk);
         let t0 = now();
 
         seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
@@ -1716,6 +1920,7 @@ mod tests {
             &install,
             1,
             &b64url_encode(&pk1),
+            &dev_pk_b64,
             true,
             false,
             "armed",
@@ -1750,6 +1955,7 @@ mod tests {
             &install,
             2,
             &b64url_encode(&pk2),
+            &dev_pk_b64,
             true,
             false,
             "armed",
@@ -1828,6 +2034,293 @@ mod tests {
         let cmd_id = format_uuidv4(&random_uuidv4());
         assert_eq!(query_status(&db, &cmd_id).unwrap_err(), "db_unavailable");
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unauthenticated_bare_boolean_receipt_rejected() {
+        let (dir, db) = make_test_db("bare_rcpt");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (_seed, pk) = generate_keypair();
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+
+        let bare = json!({
+            "protocol": "remote-control/v1",
+            "account_id": acct,
+            "receiver_id": recv,
+            "product": "collieim-android-trailblazer",
+            "installation_id": install,
+            "enrollment_generation": 1,
+            "controller_public_key": b64url_encode(&pk),
+            "erase_allowed": true,
+            "erase_after_unlink_consented": true,
+            "reachability": "armed",
+            "capabilities": ["wake", "test", "status", "remote-control/v1"]
+        });
+        assert_eq!(
+            confirm_recovery_receipt_json(&db, &serde_json::to_vec(&bare).unwrap(), now())
+                .unwrap_err(),
+            "device_key_required"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authenticated_receipt_check_ack_survives_route_removal_and_provider_acceptance() {
+        let (dir, db) = make_test_db("e2e_check");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let sibling_recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let sibling_install = format_uuidv4(&random_uuidv4());
+        let (ctrl_seed, ctrl_pk) = generate_keypair();
+        let (dev_seed, dev_pk) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        seed_active_v4_route(&db, &acct, &sibling_recv, "gen-1", 1);
+
+        let sign_receipt = |r_id: &str, inst_id: &str| {
+            let transcript = encode_receipt_transcript(
+                &parse_uuidv4(&acct).unwrap(),
+                &parse_uuidv4(r_id).unwrap(),
+                "collieim-android-trailblazer",
+                &parse_uuidv4(inst_id).unwrap(),
+                1,
+                &ctrl_pk,
+                true,
+                true,
+                "armed",
+            )
+            .unwrap();
+            let sig = colliesocket_recovery::sign_bytes(&dev_seed, &transcript).unwrap();
+            serde_json::to_vec(&json!({
+                "protocol": "remote-control/v1",
+                "account_id": acct,
+                "receiver_id": r_id,
+                "product": "collieim-android-trailblazer",
+                "installation_id": inst_id,
+                "enrollment_generation": 1,
+                "controller_public_key": b64url_encode(&ctrl_pk),
+                "device_public_key": b64url_encode(&dev_pk),
+                "device_signature": b64url_encode(&sig),
+                "erase_allowed": true,
+                "erase_after_unlink_consented": true,
+                "reachability": "armed",
+                "capabilities": ["wake", "test", "status", "remote-control/v1"]
+            }))
+            .unwrap()
+        };
+
+        confirm_recovery_receipt_json(&db, &sign_receipt(&recv, &install), t0).unwrap();
+        confirm_recovery_receipt_json(&db, &sign_receipt(&sibling_recv, &sibling_install), t0)
+            .unwrap();
+
+        // Owner sends until_reconnect erase while linked, then provider accepts (2xx)
+        // but push delivery is lost before device receives it.
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let erase_cmd = Command::new_with_mode(
+            Action::Erase,
+            DeliveryMode::UntilReconnect,
+            "collieim-android-trailblazer".to_owned(),
+            parse_uuidv4(&install).unwrap(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0,
+            0,
+        )
+        .unwrap();
+        let erase_pay = encode_payload(&sign_command(&ctrl_seed, &erase_cmd).unwrap()).unwrap();
+        enqueue_recovery_envelope(&db, &acct, &recv, &erase_pay, t0).unwrap();
+
+        // Simulate provider 200 acceptance (still keeping durable envelope for until_reconnect).
+        let claim = claim_recovery_by_id(&db, &cmd_id, t0).unwrap().unwrap();
+        finish_recovery_claim(
+            &db,
+            &claim,
+            "accepted_by_provider",
+            Some(200),
+            false,
+            None,
+            t0,
+        )
+        .unwrap();
+
+        // Now unlink AND completely remove the messaging route from push_receivers!
+        unlink_recovery_grant(&db, &acct, &recv, t0 + 5).unwrap();
+        let store = open_store(&db).unwrap();
+        store
+            .connection()
+            .execute(
+                "DELETE FROM push_receivers WHERE account_id = ?1 AND receiver_id = ?2",
+                params![acct, recv],
+            )
+            .unwrap();
+        drop(store);
+
+        // Device reconnects later (no messaging route, past provider acceptance) and checks in.
+        let nonce = random_uuidv4();
+        let check_msg = encode_check_transcript(
+            &parse_uuidv4(&acct).unwrap(),
+            &parse_uuidv4(&recv).unwrap(),
+            &parse_uuidv4(&install).unwrap(),
+            1,
+            &nonce,
+        );
+        let check_sig = colliesocket_recovery::sign_bytes(&dev_seed, &check_msg).unwrap();
+        let checked = device_check_pending(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            1,
+            &b64url_encode(&nonce),
+            &b64url_encode(&check_sig),
+        )
+        .unwrap();
+        assert_eq!(checked["pending"], true);
+        assert_eq!(checked["command_id"], cmd_id);
+        assert_eq!(checked["messaging_access_restored"], false);
+
+        // Sibling sees NO pending erase.
+        let sib_msg = encode_check_transcript(
+            &parse_uuidv4(&acct).unwrap(),
+            &parse_uuidv4(&sibling_recv).unwrap(),
+            &parse_uuidv4(&sibling_install).unwrap(),
+            1,
+            &nonce,
+        );
+        let sib_sig = colliesocket_recovery::sign_bytes(&dev_seed, &sib_msg).unwrap();
+        let sib_checked = device_check_pending(
+            &db,
+            &acct,
+            &sibling_recv,
+            &sibling_install,
+            1,
+            &b64url_encode(&nonce),
+            &b64url_encode(&sib_sig),
+        )
+        .unwrap();
+        assert_eq!(sib_checked["pending"], false);
+
+        // Device acks execution -> command clears envelope and cannot replay.
+        let ack_msg = encode_ack_transcript(
+            &parse_uuidv4(&cmd_id).unwrap(),
+            &parse_uuidv4(&install).unwrap(),
+            1,
+            "erased",
+        );
+        let ack_sig = colliesocket_recovery::sign_bytes(&dev_seed, &ack_msg).unwrap();
+        let acked = device_ack_command(
+            &db,
+            &cmd_id,
+            &install,
+            1,
+            "erased",
+            &b64url_encode(&ack_sig),
+            t0 + 20,
+        )
+        .unwrap();
+        assert_eq!(acked["state"], "acked");
+        assert_eq!(acked["device_receipt_verified"], true);
+
+        let rechecked = device_check_pending(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            1,
+            &b64url_encode(&nonce),
+            &b64url_encode(&check_sig),
+        )
+        .unwrap();
+        assert_eq!(rechecked["pending"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduler_and_full_day_retry_and_lease_regressions() {
+        let (dir, db) = make_test_db("sched_reg");
+        let (seed, _pk) = generate_keypair();
+        let t0 = now();
+        let expires = t0 + MAX_LIFETIME_SECONDS;
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let cmd = Command::new(
+            Action::Lock,
+            "collieim-android-trailblazer".to_owned(),
+            random_uuidv4(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0,
+            expires,
+        )
+        .unwrap();
+        let payload =
+            String::from_utf8(encode_payload(&sign_command(&seed, &cmd).unwrap()).unwrap())
+                .unwrap();
+
+        let store = open_store(&db).unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO recovery_commands (
+                    command_id, account_id, receiver_id, receiver_generation,
+                    subscription_epoch, grant_revision, action, delivery_mode,
+                    envelope_json, issued_at, expires_at, attempts, next_attempt_at,
+                    lease_until, lease_token, state, http_status, updated_at
+                ) VALUES (?1, ?2, ?3, 'gen-1', 1, 1, 'lock', 0, ?4, ?5, ?6, 0, ?5, NULL, NULL, 'queued', NULL, ?5)",
+                params![
+                    cmd_id,
+                    format_uuidv4(&random_uuidv4()),
+                    format_uuidv4(&random_uuidv4()),
+                    payload,
+                    t0,
+                    expires
+                ],
+            )
+            .unwrap();
+        drop(store);
+
+        let mut clock = t0;
+        let mut saw_past_5m = false;
+        let mut saw_last_hour = false;
+        for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+            let claim = claim_due_recovery(&db, clock).unwrap().unwrap();
+            assert_eq!(claim.attempts, attempt);
+            assert_eq!(claim.expires_at, expires);
+            if clock - t0 > 300 {
+                saw_past_5m = true;
+            }
+            if clock >= expires - 3600 && clock < expires {
+                saw_last_hour = true;
+                finish_recovery_claim(
+                    &db,
+                    &claim,
+                    "accepted_by_provider",
+                    Some(200),
+                    true,
+                    None,
+                    clock,
+                )
+                .unwrap();
+                break;
+            }
+            let next_at = clock + retry_backoff_seconds(claim.attempts);
+            finish_recovery_claim(
+                &db,
+                &claim,
+                "queued",
+                Some(503),
+                false,
+                Some(next_at),
+                clock,
+            )
+            .unwrap();
+            clock = next_at;
+        }
+        assert!(saw_past_5m && saw_last_hour);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
