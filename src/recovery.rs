@@ -406,7 +406,7 @@ pub fn confirm_recovery_grant(
                  updated_at = ?1
              WHERE account_id = ?2
                AND receiver_id = ?3
-               AND state = 'queued'",
+               AND state IN ('queued', 'accepted_by_provider')",
             params![confirmed_at, account_id, receiver_id],
         )
         .map_err(|_| "db_unavailable")?;
