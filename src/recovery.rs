@@ -250,9 +250,23 @@ pub fn confirm_recovery_grant(
         return Err("receiver_not_active_v4");
     };
 
-    let existing: Option<(u64, String, u64, i64, String)> = tx
+    #[allow(clippy::type_complexity)]
+    let existing: Option<(
+        u64,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        u64,
+        i64,
+        String,
+    )> = tx
         .query_row(
-            "SELECT enrollment_generation, controller_public_key, grant_revision, revoked, link_state
+            "SELECT enrollment_generation, controller_public_key, device_public_key,
+                    installation_id, product, erase_allowed, erase_after_unlink_consented,
+                    grant_revision, revoked, link_state
              FROM recovery_grants
              WHERE account_id = ?1 AND receiver_id = ?2",
             params![account_id, receiver_id],
@@ -260,9 +274,14 @@ pub fn confirm_recovery_grant(
                 Ok((
                     row.get::<_, i64>(0)? as u64,
                     row.get(1)?,
-                    row.get::<_, i64>(2)? as u64,
+                    row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get::<_, i64>(7)? as u64,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
@@ -270,7 +289,18 @@ pub fn confirm_recovery_grant(
         .map_err(|_| "db_unavailable")?;
 
     let (next_revision, invalidate_queue) = match existing {
-        Some((prev_gen, prev_pk, prev_rev, prev_revoked, prev_link_state)) => {
+        Some((
+            prev_gen,
+            prev_pk,
+            prev_dev_pk,
+            prev_install,
+            prev_product,
+            prev_erase,
+            prev_post_unlink,
+            prev_rev,
+            prev_revoked,
+            prev_link_state,
+        )) => {
             if prev_revoked == 1 && enrollment_generation <= prev_gen {
                 return Err("grant_revoked_replay_rejected");
             }
@@ -280,9 +310,16 @@ pub fn confirm_recovery_grant(
             if enrollment_generation < prev_gen {
                 return Err("generation_rollback");
             }
-            if prev_pk != controller_public_key || prev_revoked == 1 {
+            let identity_or_consent_changed = prev_pk != controller_public_key
+                || prev_dev_pk != device_public_key
+                || prev_install != installation_id
+                || prev_product != product
+                || prev_erase != i64::from(erase_allowed)
+                || prev_post_unlink != i64::from(erase_after_unlink_consented)
+                || prev_revoked == 1;
+            if identity_or_consent_changed || enrollment_generation > prev_gen {
                 if enrollment_generation <= prev_gen {
-                    return Err("key_rotation_requires_new_generation");
+                    return Err("grant_change_requires_new_generation");
                 }
                 (prev_rev.saturating_add(1), true)
             } else {
@@ -2795,6 +2832,118 @@ mod tests {
             confirm_recovery_receipt_json(&db, &rcpt, t0 + 4).unwrap_err(),
             "receiver_not_active_v4"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_generation_device_install_or_consent_change_is_rejected() {
+        let (dir, db) = make_test_db("samegen");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install1 = format_uuidv4(&random_uuidv4());
+        let install2 = format_uuidv4(&random_uuidv4());
+        let (_ctrl_seed, ctrl_pk) = generate_keypair();
+        let (_dev_seed1, dev_pk1) = generate_keypair();
+        let (_dev_seed2, dev_pk2) = generate_keypair();
+        let ctrl_b64 = b64url_encode(&ctrl_pk);
+        let dev1_b64 = b64url_encode(&dev_pk1);
+        let dev2_b64 = b64url_encode(&dev_pk2);
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install1,
+            1,
+            &ctrl_b64,
+            &dev1_b64,
+            true,
+            false,
+            "armed",
+            t0,
+        )
+        .unwrap();
+
+        // Same generation with changed device key -> rejected.
+        assert_eq!(
+            confirm_recovery_grant(
+                &db,
+                &acct,
+                &recv,
+                "collieim-android-trailblazer",
+                &install1,
+                1,
+                &ctrl_b64,
+                &dev2_b64,
+                true,
+                false,
+                "armed",
+                t0 + 1,
+            )
+            .unwrap_err(),
+            "grant_change_requires_new_generation"
+        );
+
+        // Same generation with changed installation_id -> rejected.
+        assert_eq!(
+            confirm_recovery_grant(
+                &db,
+                &acct,
+                &recv,
+                "collieim-android-trailblazer",
+                &install2,
+                1,
+                &ctrl_b64,
+                &dev1_b64,
+                true,
+                false,
+                "armed",
+                t0 + 1,
+            )
+            .unwrap_err(),
+            "grant_change_requires_new_generation"
+        );
+
+        // Same generation with changed consent flag -> rejected.
+        assert_eq!(
+            confirm_recovery_grant(
+                &db,
+                &acct,
+                &recv,
+                "collieim-android-trailblazer",
+                &install1,
+                1,
+                &ctrl_b64,
+                &dev1_b64,
+                true,
+                true,
+                "armed",
+                t0 + 1,
+            )
+            .unwrap_err(),
+            "grant_change_requires_new_generation"
+        );
+
+        // Incrementing generation succeeds and bumps grant_revision to 2.
+        let rev2 = confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install1,
+            2,
+            &ctrl_b64,
+            &dev1_b64,
+            true,
+            true,
+            "armed",
+            t0 + 2,
+        )
+        .unwrap();
+        assert_eq!(rev2, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
