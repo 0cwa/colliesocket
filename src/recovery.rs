@@ -666,15 +666,27 @@ pub fn device_check_pending(
         encode_check_transcript(&acct_b, &recv_b, &inst_b, enrollment_generation, &nonce);
     verify_bytes(&dev_pk, &check_transcript, &sig).map_err(|_| "invalid_device_signature")?;
 
-    // Actual authenticated round trip from the enrolled phone promotes reachability to 'armed'.
+    // Actual authenticated round trip from the enrolled phone promotes reachability to 'armed',
+    // conditioned strictly on matching device key, installation, generation, and grant_revision.
     conn.execute(
         "UPDATE recovery_grants
          SET reachability = 'armed'
          WHERE account_id = ?1
            AND receiver_id = ?2
+           AND device_public_key = ?3
+           AND installation_id = ?4
+           AND enrollment_generation = ?5
+           AND grant_revision = ?6
            AND revoked = 0
            AND reachability != 'armed'",
-        params![account_id, receiver_id],
+        params![
+            account_id,
+            receiver_id,
+            dev_pk_b64,
+            installation_id,
+            enrollment_generation as i64,
+            grant_rev
+        ],
     )
     .map_err(|_| "db_unavailable")?;
 
