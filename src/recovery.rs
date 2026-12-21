@@ -791,24 +791,49 @@ pub(crate) fn refresh_grant_binding_in_tx(
     if exists.is_none() {
         return Ok(());
     }
-    tx.execute(
-        "UPDATE recovery_grants
-         SET receiver_generation = ?3, subscription_epoch = ?4
-         WHERE account_id = ?1
-           AND receiver_id = ?2
-           AND link_state = 'linked'
-           AND revoked = 0
-           AND receiver_generation = ?5 AND subscription_epoch = ?6",
-        params![
-            account_id,
-            receiver_id,
-            new_generation,
-            new_epoch,
-            previous.0,
-            previous.1
-        ],
-    )
-    .map_err(|_| "db_unavailable")?;
+    let updated_grant = tx
+        .execute(
+            "UPDATE recovery_grants
+             SET receiver_generation = ?3, subscription_epoch = ?4
+             WHERE account_id = ?1
+               AND receiver_id = ?2
+               AND link_state = 'linked'
+               AND revoked = 0
+               AND receiver_generation = ?5 AND subscription_epoch = ?6",
+            params![
+                account_id,
+                receiver_id,
+                new_generation,
+                new_epoch,
+                previous.0,
+                previous.1
+            ],
+        )
+        .map_err(|_| "db_unavailable")?;
+    if updated_grant > 0 {
+        tx.execute(
+            "UPDATE recovery_commands
+             SET receiver_generation = ?3, subscription_epoch = ?4
+             WHERE account_id = ?1
+               AND receiver_id = ?2
+               AND receiver_generation = ?5
+               AND subscription_epoch = ?6
+               AND state IN ('queued', 'accepted_by_provider')
+               AND grant_revision = (
+                   SELECT grant_revision FROM recovery_grants
+                   WHERE account_id = ?1 AND receiver_id = ?2
+               )",
+            params![
+                account_id,
+                receiver_id,
+                new_generation,
+                new_epoch,
+                previous.0,
+                previous.1
+            ],
+        )
+        .map_err(|_| "db_unavailable")?;
+    }
     Ok(())
 }
 
@@ -3233,6 +3258,217 @@ mod tests {
         assert_eq!(
             enqueue_recovery_envelope(&db, &acct, &recv, &pay, t0).unwrap_err(),
             "reachability_not_armed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authenticated_refresh_preserves_pending_command_and_reimport_retires_it() {
+        let (dir, db) = make_test_db("ref_pend");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (ctrl_seed, ctrl_pk) = generate_keypair();
+        let (_dev_seed, dev_pk) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install,
+            1,
+            &b64url_encode(&ctrl_pk),
+            &b64url_encode(&dev_pk),
+            true,
+            true,
+            "armed",
+            t0,
+        )
+        .unwrap();
+
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let cmd = Command::new_with_mode(
+            Action::Erase,
+            DeliveryMode::UntilReconnect,
+            "collieim-android-trailblazer".to_owned(),
+            parse_uuidv4(&install).unwrap(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0,
+            0,
+        )
+        .unwrap();
+        let pay = encode_payload(&sign_command(&ctrl_seed, &cmd).unwrap()).unwrap();
+        enqueue_recovery_envelope(&db, &acct, &recv, &pay, t0).unwrap();
+
+        // Authenticated refresh updates BOTH grant and pending queued command atomically.
+        seed_active_v4_route(&db, &acct, &recv, "gen-refreshed", 2);
+        let mut store = open_store(&db).unwrap();
+        let tx = store.connection_mut().transaction().unwrap();
+        refresh_grant_binding_in_tx(&tx, &acct, &recv, ("gen-1", 1), "gen-refreshed", 2).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+
+        let claim = claim_recovery_by_id(&db, &cmd_id, t0 + 1).unwrap().unwrap();
+        assert_eq!(claim.receiver_generation, "gen-refreshed");
+        assert_eq!(claim.subscription_epoch, 2);
+
+        // Replacement import atomically retires the grant and invalidates pending commands.
+        let mut store = open_store(&db).unwrap();
+        let tx = store.connection_mut().transaction().unwrap();
+        retire_grant_on_reimport_in_tx(&tx, &acct, &recv, t0 + 2).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+
+        assert_eq!(
+            lookup_active_v4_receiver(&db, &acct, &recv).unwrap_err(),
+            "recovery_not_confirmed"
+        );
+        assert_eq!(query_status(&db, &cmd_id).unwrap()["state"], "failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ack_rejects_wrong_action_outcome_and_persists_outcome_in_status() {
+        let (dir, db) = make_test_db("ack_act");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (ctrl_seed, ctrl_pk) = generate_keypair();
+        let (dev_seed, dev_pk) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install,
+            1,
+            &b64url_encode(&ctrl_pk),
+            &b64url_encode(&dev_pk),
+            true,
+            true,
+            "armed",
+            t0,
+        )
+        .unwrap();
+
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let cmd = Command::new_with_mode(
+            Action::Erase,
+            DeliveryMode::UntilReconnect,
+            "collieim-android-trailblazer".to_owned(),
+            parse_uuidv4(&install).unwrap(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0,
+            0,
+        )
+        .unwrap();
+        let pay = encode_payload(&sign_command(&ctrl_seed, &cmd).unwrap()).unwrap();
+        enqueue_recovery_envelope(&db, &acct, &recv, &pay, t0).unwrap();
+
+        let wrong_sig = colliesocket_recovery::sign_bytes(
+            &dev_seed,
+            &encode_ack_transcript(
+                &parse_uuidv4(&cmd_id).unwrap(),
+                &parse_uuidv4(&install).unwrap(),
+                1,
+                "locked",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            device_ack_command(
+                &db,
+                &cmd_id,
+                &install,
+                1,
+                "locked",
+                &b64url_encode(&wrong_sig),
+                t0 + 1
+            )
+            .unwrap_err(),
+            "ack_outcome_action_mismatch"
+        );
+
+        let ok_sig = colliesocket_recovery::sign_bytes(
+            &dev_seed,
+            &encode_ack_transcript(
+                &parse_uuidv4(&cmd_id).unwrap(),
+                &parse_uuidv4(&install).unwrap(),
+                1,
+                "erased",
+            ),
+        )
+        .unwrap();
+        device_ack_command(
+            &db,
+            &cmd_id,
+            &install,
+            1,
+            "erased",
+            &b64url_encode(&ok_sig),
+            t0 + 2,
+        )
+        .unwrap();
+        let status = query_status(&db, &cmd_id).unwrap();
+        assert_eq!(status["state"], "acked");
+        assert_eq!(status["ack_outcome"], "erased");
+        assert_eq!(status["device_receipt_verified"], true);
+        assert_eq!(status["wipe_completion_verified"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_generation_reachability_change_is_rejected() {
+        let (dir, db) = make_test_db("reach_chg");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (_ctrl_seed, ctrl_pk) = generate_keypair();
+        let (_dev_seed, dev_pk) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install,
+            1,
+            &b64url_encode(&ctrl_pk),
+            &b64url_encode(&dev_pk),
+            true,
+            true,
+            "unreachable",
+            t0,
+        )
+        .unwrap();
+
+        assert_eq!(
+            confirm_recovery_grant(
+                &db,
+                &acct,
+                &recv,
+                "collieim-android-trailblazer",
+                &install,
+                1,
+                &b64url_encode(&ctrl_pk),
+                &b64url_encode(&dev_pk),
+                true,
+                true,
+                "armed",
+                t0 + 1,
+            )
+            .unwrap_err(),
+            "grant_change_requires_new_generation"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
