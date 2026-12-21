@@ -178,6 +178,18 @@ fn encrypt_event(event: &Event, sub: &Subscription) -> Result<Vec<u8>, &'static 
         .encrypt_padded(&bytes)
         .map_err(|_| "invalid_event")
 }
+
+/// Encrypts a validated `remote-control/v1` payload inside the exact same
+/// padded RFC 8291 transport without touching `encrypted-push/v4` `Event`.
+pub fn encrypt_recovery_payload(
+    payload_bytes: &[u8],
+    sub: &Subscription,
+) -> Result<Vec<u8>, &'static str> {
+    SubscriptionKeys::from_base64url(&sub.p256dh, &sub.auth)
+        .map_err(|_| "invalid_key")?
+        .encrypt_padded(payload_bytes)
+        .map_err(|_| "invalid_recovery_payload")
+}
 pub async fn drain_once() -> Result<bool, &'static str> {
     let mut store = PushStore::open(config::get_db()).map_err(|e| e.code())?;
     let Some(claim) = store.claim_due(now()).map_err(|e| e.code())? else {

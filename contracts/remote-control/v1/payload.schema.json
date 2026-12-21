@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://colliesocket.local/contracts/remote-control/v1/payload.schema.json",
+  "title": "remote-control/v1 encrypted push payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "command"],
+  "properties": {
+    "protocol": {
+      "const": "remote-control/v1"
+    },
+    "command": {
+      "type": "string",
+      "minLength": 140,
+      "maxLength": 2048,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    }
+  }
+}

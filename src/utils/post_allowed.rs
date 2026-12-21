@@ -64,14 +64,19 @@ impl Resolve for ResolveNothing {
 
 enum Payload {
     Encrypted(Vec<u8>),
+    RecoveryEncrypted(Vec<u8>),
     LegacyWake,
 }
 impl Payload {
     fn validate(&self, ttl: u32) -> Result<()> {
-        if !(1..=300).contains(&ttl) {
+        let max_ttl = match self {
+            Self::RecoveryEncrypted(_) => 86_400,
+            Self::Encrypted(_) | Self::LegacyWake => 300,
+        };
+        if !(1..=max_ttl).contains(&ttl) {
             return Err(eyre!(Error::InvalidTtl));
         }
-        if let Self::Encrypted(body) = self {
+        if let Self::Encrypted(body) | Self::RecoveryEncrypted(body) = self {
             if body.len() != 4096
                 || body[16..20] != 4096_u32.to_be_bytes()
                 || body[20] != 65
@@ -94,6 +99,33 @@ pub async fn post_encrypted_if(
     let payload = Payload::Encrypted(body);
     payload.validate(ttl)?;
     post_configured(url, payload, ttl, current).await
+}
+
+/// Dispatch an already-encrypted remote-control/v1 frame over the same padded
+/// RFC 8291 transport with its bounded offline window (at most 24 hours).
+/// Ordinary wakes remain strictly limited to 300 seconds. The `TTL` header is
+/// computed strictly after DNS resolution and the final pre-send guard so
+/// elapsed wait time never extends the remaining delivery window.
+/// A provider response is never proof of device receipt or execution.
+pub async fn post_recovery_encrypted_at(
+    url: Url,
+    body: Vec<u8>,
+    expires_at: Option<i64>,
+    current: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<Option<reqwest::Response>> {
+    let initial_ttl = match expires_at {
+        Some(exp) => {
+            let rem = exp.saturating_sub(crate::push::now());
+            if rem <= 0 {
+                return Err(eyre!("expired"));
+            }
+            rem.clamp(1, 86_400) as u32
+        }
+        None => 86_400,
+    };
+    let payload = Payload::RecoveryEncrypted(body);
+    payload.validate(initial_ttl)?;
+    post_configured_at(url, payload, initial_ttl, expires_at, current).await
 }
 
 /// Exactly one generic wake payload; no caller-supplied plaintext or fake encoding.
@@ -123,6 +155,16 @@ async fn post_configured(
     ttl: u32,
     current: impl FnOnce() -> Result<bool, &'static str>,
 ) -> Result<Option<reqwest::Response>> {
+    post_configured_at(url, payload, ttl, None, current).await
+}
+
+async fn post_configured_at(
+    url: Url,
+    payload: Payload,
+    ttl: u32,
+    expires_at: Option<i64>,
+    current: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<Option<reqwest::Response>> {
     // Bound the entire operation, including policy DNS and send-time re-resolution.
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         if !config::is_endpoint_valid(url.as_str()).await {
@@ -130,7 +172,16 @@ async fn post_configured(
         }
         let explicit_origin = config::is_endpoint_allowed_by_user(&url).then(|| url.origin());
         let authorization = vapid::get_vapid_header(url.origin()).ok();
-        post_with_guard(url, payload, ttl, explicit_origin, authorization, current).await
+        post_with_guard_at(
+            url,
+            payload,
+            ttl,
+            expires_at,
+            explicit_origin,
+            authorization,
+            current,
+        )
+        .await
     })
     .await
     .map_err(|_| eyre!(Error::TransportTimeout))?
@@ -220,6 +271,27 @@ async fn post_with_guard(
     authorization: Option<String>,
     current: impl FnOnce() -> Result<bool, &'static str>,
 ) -> Result<Option<reqwest::Response>> {
+    post_with_guard_at(
+        url,
+        payload,
+        ttl,
+        None,
+        explicit_origin,
+        authorization,
+        current,
+    )
+    .await
+}
+
+async fn post_with_guard_at(
+    url: Url,
+    payload: Payload,
+    ttl: u32,
+    expires_at: Option<i64>,
+    explicit_origin: Option<Origin>,
+    authorization: Option<String>,
+    current: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<Option<reqwest::Response>> {
     payload.validate(ttl)?;
     let client = checked_client(&url, explicit_origin.as_ref()).await?;
     let mut request = client
@@ -227,7 +299,7 @@ async fn post_with_guard(
         .header("TTL", ttl)
         .header("Urgency", "normal");
     request = match payload {
-        Payload::Encrypted(body) => request
+        Payload::Encrypted(body) | Payload::RecoveryEncrypted(body) => request
             .header("Content-Type", "application/octet-stream")
             .header("Content-Encoding", "aes128gcm")
             .body(body),
@@ -238,11 +310,23 @@ async fn post_with_guard(
     if let Some(authorization) = authorization {
         request = request.header("Authorization", authorization);
     }
-    let request = request.build().map_err(|_| eyre!(Error::TransportFailed))?;
+    let mut request = request.build().map_err(|_| eyre!(Error::TransportFailed))?;
     // Recheck after DNS and request construction. Once authorized here the request
     // is in flight, so a later local revoke cannot recall it from a provider.
     if !current().map_err(|code| eyre!(code))? {
         return Ok(None);
+    }
+    if let Some(exp) = expires_at {
+        let fresh_rem = exp.saturating_sub(crate::push::now());
+        if fresh_rem <= 0 {
+            return Err(eyre!("expired"));
+        }
+        let fresh_ttl = fresh_rem.clamp(1, 86_400) as u32;
+        request.headers_mut().insert(
+            reqwest::header::HeaderName::from_static("ttl"),
+            reqwest::header::HeaderValue::from_str(&fresh_ttl.to_string())
+                .map_err(|_| eyre!(Error::InvalidTtl))?,
+        );
     }
     client.execute(request).await.map(Some).map_err(|error| {
         // Drop the source error: reqwest Display/Debug includes endpoint tokens.

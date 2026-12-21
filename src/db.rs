@@ -139,9 +139,35 @@ impl MollySocketDb {
         co: &Connection,
         expected_generation: Option<&str>,
     ) -> Result<bool> {
-        Ok(self.db.lock().unwrap().execute(
+        let mut guard = self.db.lock().unwrap();
+        let tx = guard.transaction()?;
+        let changed = tx.execute(
             "UPDATE connections SET forbidden=1 WHERE uuid=?1 AND device_id=?2 AND password=?3 AND endpoint=?4 AND forbidden=0 AND COALESCE((SELECT generation FROM receiver_bridges WHERE account_id=?1),(SELECT generation FROM encrypted_subscription_generations WHERE account_id=?1)) IS ?5",
-            rusqlite::params![co.uuid,co.device_id,co.password,co.endpoint,expected_generation])?>0)
+            rusqlite::params![co.uuid,co.device_id,co.password,co.endpoint,expected_generation],
+        )? > 0;
+        if changed {
+            let has_table: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_grants')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_table {
+                let mut stmt = tx.prepare(
+                    "SELECT receiver_id FROM recovery_grants WHERE account_id=?1 AND revoked=0",
+                )?;
+                let receivers: Vec<String> = stmt
+                    .query_map([&co.uuid], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let now_ts = crate::push::now();
+                for receiver_id in receivers {
+                    crate::recovery::unlink_grant_in_tx(&tx, &co.uuid, &receiver_id, now_ts)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn list(&self) -> Result<Vec<Connection>> {
@@ -223,10 +249,40 @@ mod tests {
             old.endpoint.clone(),
         );
         db.add_legacy(&new).unwrap();
+        {
+            let conn = db.db.lock().unwrap();
+            conn.execute_batch(crate::recovery::RECOVERY_TABLE_SCHEMA)
+                .unwrap();
+            for (receiver, consent) in [("keep", true), ("drop", false)] {
+                conn.execute(
+                    "INSERT INTO recovery_grants
+                     (account_id,receiver_id,receiver_generation,subscription_epoch,product,
+                      installation_id,enrollment_generation,controller_public_key,erase_allowed,
+                      erase_after_unlink_consented,confirmed_at)
+                     VALUES (?1,?2,'generation',1,'test',?2,1,'synthetic',1,?3,1)",
+                    rusqlite::params![new.uuid, receiver, consent],
+                )
+                .unwrap();
+            }
+        }
+        let grant = |receiver: &str| -> (String, String, bool) {
+            db.db.lock().unwrap().query_row(
+                "SELECT link_state, scope, revoked FROM recovery_grants WHERE account_id=?1 AND receiver_id=?2",
+                rusqlite::params![new.uuid, receiver],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            ).unwrap()
+        };
         assert!(!db.forbid_if_current(&old, None).unwrap());
+        assert_eq!(grant("keep").0, "linked");
+        assert!(!grant("drop").2);
         assert!(!db.get(&old.uuid).unwrap().forbidden);
         assert!(db.forbid_if_current(&new, None).unwrap());
         assert!(db.get(&new.uuid).unwrap().forbidden);
+        assert_eq!(
+            grant("keep"),
+            ("unlinked".into(), "erase_only".into(), false)
+        );
+        assert!(grant("drop").2);
         drop(db);
         std::fs::remove_dir_all(directory).unwrap();
     }

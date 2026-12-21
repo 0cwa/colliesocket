@@ -255,8 +255,9 @@ class Harness:
             tables = connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
             ).fetchall()
+            # Recovery also uses WITHOUT ROWID tables. Compare all rows in a stable order.
             contents = [
-                (name, connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall())
+                (name, sorted(connection.execute(f'SELECT * FROM "{name}"'), key=repr))
                 for (name,) in tables
             ]
         return hashlib.sha256(repr(contents).encode()).hexdigest()
@@ -899,6 +900,23 @@ class Harness:
         require(self.provider.count == sent and self.queued() == 0, "revoked account reached provider")
         self.cli("push", "wake", ACCOUNT, config=narrow, error="invalid_enrollment")
         self.cli("connection", "ping", ACCOUNT, config=narrow, error="invalid_enrollment")
+        target = ["--account-id", ACCOUNT, "--receiver-id", identifier(7)]
+        self.cli("recovery", "relay", *target, "--stdin", config=narrow,
+                 data=b"{}", error="invalid_enrollment")
+        self.cli("recovery", "check-pending", *target, "--installation-id", identifier(8),
+                 "--generation", "1", "--nonce", "synthetic", "--device-signature", "synthetic",
+                 config=narrow, error="invalid_enrollment")
+        self.cli("recovery", "drain", "--once")
+        now = int(time.time())
+        self.rows("""INSERT INTO recovery_commands
+                   (command_id, account_id, receiver_id, receiver_generation, subscription_epoch,
+                    envelope_json, issued_at, expires_at, state, updated_at)
+                   VALUES (?, ?, ?, ?, 1, '{}', ?, ?, 'queued', ?)""",
+                  (identifier(9), ACCOUNT, identifier(7), identifier(8), now, now + 300, now))
+        self.cli("recovery", "drain", "--once", config=narrow, error="invalid_enrollment")
+        require(self.rows("SELECT state, envelope_json FROM recovery_commands WHERE command_id=?",
+                          (identifier(9),)) == [("failed", None)], "disallowed recovery retained its envelope")
+        self.mark("account allowlist blocks recovery enqueue, pending retrieval and queued delivery")
         self.import_value(self.recovered, config=narrow, error="invalid_enrollment")
         require(self.provider.count == sent, "revoked new operation reached provider")
         self.mark("narrow account allowlist blocks existing queue,new wake/ping,and enrollment receipt access")

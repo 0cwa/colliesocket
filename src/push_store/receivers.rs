@@ -320,6 +320,8 @@ pub(super) fn install(
          import_seq=excluded.import_seq, generation=excluded.generation,last_control_digest=NULL,control_status_at=NULL",
         params![account,receiver,enrollment.label,enrollment.subscription.instance,epoch as i64,json,enrollment.control_key,enrollment.request_id,enrollment.import_seq as i64,generation],
     )?;
+    crate::recovery::retire_grant_on_reimport_in_tx(tx, account, receiver, now)
+        .map_err(|_| StoreError::StateUnavailable)?;
     let fingerprint = openssl::sha::sha256(&key_bytes(&enrollment.control_key, 32)?);
     tx.execute(
         "INSERT INTO receiver_enrollment_requests VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -485,6 +487,8 @@ impl PushStore {
         )? > 0;
         if changed {
             delete_route_queue(&tx, account, receiver)?;
+            crate::recovery::unlink_grant_in_tx(&tx, account, receiver, crate::push::now())
+                .map_err(|_| StoreError::StateUnavailable)?;
         }
         tx.commit()?;
         Ok(changed)
@@ -648,8 +652,10 @@ impl PushStore {
                 .clone_from(&update.subscription.endpoint);
             subscription.p256dh.clone_from(&update.subscription.p256dh);
             subscription.auth.clone_from(&update.subscription.auth);
+            let previous_epoch = subscription.subscription_epoch;
             subscription.subscription_epoch = update.subscription_epoch;
             subscription.validate()?;
+            let previous_generation = generation;
             generation = token()?;
             tx.execute(
                 "UPDATE push_receivers SET subscription_json=?3,subscription_epoch=?4,state='active',
@@ -657,6 +663,15 @@ impl PushStore {
                 params![co.uuid,receiver,serde_json::to_string(&subscription)?,subscription.subscription_epoch as i64,generation,update.digest.as_slice()],
             )?;
             delete_route_queue(&tx, &co.uuid, receiver)?;
+            crate::recovery::refresh_grant_binding_in_tx(
+                &tx,
+                &co.uuid,
+                receiver,
+                (&previous_generation, previous_epoch as i64),
+                &generation,
+                subscription.subscription_epoch as i64,
+            )
+            .map_err(|_| StoreError::StateUnavailable)?;
         } else if update.subscription_epoch == subscription.subscription_epoch
             && last_digest.as_deref() == Some(update.digest.as_slice())
             && state == "active"

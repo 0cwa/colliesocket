@@ -18,6 +18,10 @@
 !crates/colliesocket-push/tests/
 !crates/colliesocket-push/tests/**
 !crates/colliesocket-push/LICENSE-web-push-native-MIT
+!crates/colliesocket-recovery/
+!crates/colliesocket-recovery/Cargo.toml
+!crates/colliesocket-recovery/src/
+!crates/colliesocket-recovery/src/**
 !crates/windows-private-files/
 !crates/windows-private-files/Cargo.toml
 !crates/windows-private-files/src/

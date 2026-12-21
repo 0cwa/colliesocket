@@ -46,6 +46,8 @@ struct Config {
     molly_primary: bool,
     push_only: bool,
     ready_port: u16,
+    #[serde(default)]
+    recovery_port: Option<u16>,
 }
 
 impl Debug for Config {
@@ -56,6 +58,7 @@ impl Debug for Config {
             .field("webserver", &self.webserver)
             .field("push_only", &self.push_only)
             .field("ready_port", &self.ready_port)
+            .field("recovery_port", &self.recovery_port)
             .field("secrets", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -103,6 +106,7 @@ impl Default for Config {
             molly_primary: false,
             push_only: false,
             ready_port: 8021,
+            recovery_port: None,
         }
     }
 }
@@ -126,6 +130,13 @@ pub fn get_port() -> u16 {
 
 pub fn get_ready_port() -> u16 {
     get_cfg().ready_port
+}
+
+/// Optional loopback-only port serving strictly the Ed25519 device-authenticated
+/// `/v1/recovery/check-pending` and `/v1/recovery/ack` endpoints. Closed (`None`)
+/// by default; requires explicit opt-in and an HTTPS proxy/tunnel to reach phones.
+pub fn get_recovery_port() -> Option<u16> {
+    get_cfg().recovery_port
 }
 pub fn push_only() -> bool {
     get_cfg().push_only
