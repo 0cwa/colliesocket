@@ -8,6 +8,7 @@
     "version",
     "purpose",
     "action",
+    "delivery_mode",
     "product",
     "installation_id",
     "enrollment_generation",
@@ -24,6 +25,9 @@
     },
     "action": {
       "enum": ["lock", "erase"]
+    },
+    "delivery_mode": {
+      "enum": ["bounded_ttl", "until_reconnect"]
     },
     "product": {
       "type": "string",
@@ -49,7 +53,7 @@
     },
     "expires_at": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 0
     }
   }
 }

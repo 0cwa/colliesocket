@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS recovery_grants(
     link_state TEXT NOT NULL DEFAULT 'linked' CHECK(link_state IN ('linked', 'unlinked')),
     scope TEXT NOT NULL DEFAULT 'lock_and_erase' CHECK(scope IN ('lock_and_erase', 'erase_only')),
     reachability TEXT NOT NULL DEFAULT 'armed' CHECK(reachability IN ('armed', 'unreachable', 'unsupported')),
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0, 1)),
     confirmed_at INTEGER NOT NULL,
     PRIMARY KEY(account_id, receiver_id)
 );
@@ -103,7 +104,7 @@ pub struct RecoveryTarget {
     pub generation: String,
     pub subscription_epoch: i64,
     pub grant_revision: u64,
-    pub subscription: Subscription,
+    pub subscription: Option<Subscription>,
     pub installation_id: String,
     pub enrollment_generation: u64,
     pub product: String,
@@ -215,9 +216,9 @@ pub fn confirm_recovery_grant(
         return Err("receiver_not_active_v4");
     };
 
-    let existing: Option<(u64, String, u64)> = tx
+    let existing: Option<(u64, String, u64, i64)> = tx
         .query_row(
-            "SELECT enrollment_generation, controller_public_key, grant_revision
+            "SELECT enrollment_generation, controller_public_key, grant_revision, revoked
              FROM recovery_grants
              WHERE account_id = ?1 AND receiver_id = ?2",
             params![account_id, receiver_id],
@@ -226,6 +227,7 @@ pub fn confirm_recovery_grant(
                     row.get::<_, i64>(0)? as u64,
                     row.get(1)?,
                     row.get::<_, i64>(2)? as u64,
+                    row.get(3)?,
                 ))
             },
         )
@@ -233,11 +235,14 @@ pub fn confirm_recovery_grant(
         .map_err(|_| "db_unavailable")?;
 
     let (next_revision, invalidate_queue) = match existing {
-        Some((prev_gen, prev_pk, prev_rev)) => {
+        Some((prev_gen, prev_pk, prev_rev, prev_revoked)) => {
+            if prev_revoked == 1 && enrollment_generation <= prev_gen {
+                return Err("grant_revoked_replay_rejected");
+            }
             if enrollment_generation < prev_gen {
                 return Err("generation_rollback");
             }
-            if prev_pk != controller_public_key {
+            if prev_pk != controller_public_key || prev_revoked == 1 {
                 if enrollment_generation <= prev_gen {
                     return Err("key_rotation_requires_new_generation");
                 }
@@ -276,6 +281,7 @@ pub fn confirm_recovery_grant(
             link_state = 'linked',
             scope = excluded.scope,
             reachability = excluded.reachability,
+            revoked = 0,
             confirmed_at = excluded.confirmed_at",
         params![
             account_id,
@@ -557,7 +563,10 @@ pub fn revoke_recovery_grant(
         .map_err(|_| "db_unavailable")?;
     let deleted = tx
         .execute(
-            "DELETE FROM recovery_grants WHERE account_id = ?1 AND receiver_id = ?2",
+            "UPDATE recovery_grants
+             SET revoked = 1,
+                 grant_revision = grant_revision + 1
+             WHERE account_id = ?1 AND receiver_id = ?2 AND revoked = 0",
             params![account_id, receiver_id],
         )
         .map_err(|_| "db_unavailable")?;
@@ -571,7 +580,7 @@ pub fn revoke_recovery_grant(
                  updated_at = ?1
              WHERE account_id = ?2
                AND receiver_id = ?3
-               AND state = 'queued'",
+               AND state IN ('queued', 'accepted_by_provider')",
             params![current_time, account_id, receiver_id],
         )
         .map_err(|_| "db_unavailable")?;
@@ -608,19 +617,22 @@ pub fn device_check_pending(
 
     let store = open_store(db_path)?;
     let conn = store.connection();
-    let grant: Option<(String, String, i64, i64)> = conn
+    let grant: Option<(String, String, i64, i64, i64)> = conn
         .query_row(
-            "SELECT device_public_key, installation_id, enrollment_generation, grant_revision
+            "SELECT device_public_key, installation_id, enrollment_generation, grant_revision, revoked
              FROM recovery_grants
              WHERE account_id = ?1 AND receiver_id = ?2",
             params![account_id, receiver_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|_| "db_unavailable")?;
-    let Some((dev_pk_b64, stored_install, stored_gen, grant_rev)) = grant else {
+    let Some((dev_pk_b64, stored_install, stored_gen, grant_rev, revoked)) = grant else {
         return Ok(json!({ "pending": false, "reason": "no_active_grant" }));
     };
+    if revoked == 1 {
+        return Ok(json!({ "pending": false, "reason": "grant_revoked" }));
+    }
     if stored_install != installation_id || stored_gen as u64 != enrollment_generation {
         return Err("installation_or_generation_mismatch");
     }
@@ -758,7 +770,7 @@ pub fn cancel_recovery_command(
                  lease_token = NULL,
                  lease_until = NULL,
                  updated_at = ?1
-             WHERE command_id = ?2 AND state = 'queued'",
+             WHERE command_id = ?2 AND state IN ('queued', 'accepted_by_provider')",
             params![current_time, command_id],
         )
         .map_err(|_| "db_unavailable")?;
@@ -799,11 +811,13 @@ pub fn lookup_active_v4_receiver(
         String,
         String,
         String,
+        i64,
     )> = conn
         .query_row(
             "SELECT receiver_generation, subscription_epoch, grant_revision, product,
                     installation_id, enrollment_generation, controller_public_key,
-                    erase_allowed, erase_after_unlink_consented, link_state, scope, reachability
+                    erase_allowed, erase_after_unlink_consented, link_state, scope, reachability,
+                    revoked
              FROM recovery_grants
              WHERE account_id = ?1 AND receiver_id = ?2",
             params![account_id, receiver_id],
@@ -821,6 +835,7 @@ pub fn lookup_active_v4_receiver(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
                 ))
             },
         )
@@ -844,8 +859,8 @@ pub fn lookup_active_v4_receiver(
         .map_err(|_| "db_unavailable")?;
 
     let Some((
-        _grant_gen,
-        _grant_epoch,
+        grant_gen,
+        grant_epoch,
         grant_revision,
         product,
         installation_id,
@@ -856,6 +871,7 @@ pub fn lookup_active_v4_receiver(
         link_state,
         scope,
         reachability,
+        revoked,
     )) = grant
     else {
         return match row {
@@ -864,12 +880,26 @@ pub fn lookup_active_v4_receiver(
         };
     };
 
-    let Some((generation, subscription_epoch, sub_json)) = row else {
-        return Err("receiver_not_active_v4");
-    };
+    if revoked == 1 {
+        return Err("recovery_not_confirmed");
+    }
+
     let controller_public_key = parse_pk(&pk_b64)?;
-    let subscription: Subscription =
-        serde_json::from_str(&sub_json).map_err(|_| "invalid_subscription")?;
+    let (generation, subscription_epoch, subscription) = match row {
+        Some((gen, epoch, sub_json)) => {
+            let sub: Subscription =
+                serde_json::from_str(&sub_json).map_err(|_| "invalid_subscription")?;
+            (gen, epoch, Some(sub))
+        }
+        None if link_state == "unlinked"
+            && scope == "erase_only"
+            && erase_allowed == 1
+            && erase_after_unlink_consented == 1 =>
+        {
+            (grant_gen, grant_epoch, None)
+        }
+        None => return Err("receiver_not_active_v4"),
+    };
 
     Ok(RecoveryTarget {
         account_id: account_id.to_owned(),
@@ -970,7 +1000,7 @@ pub fn mark_gone_and_stale_if_current(
              lease_token = NULL,
              lease_until = NULL,
              updated_at = ?2
-         WHERE command_id = ?3 AND lease_token = ?4",
+         WHERE command_id = ?3 AND lease_token = ?4 AND state IN ('queued', 'accepted_by_provider')",
         params![
             i64::from(http_status),
             current_time,
@@ -1012,6 +1042,7 @@ pub fn expire_stale_recovery(db_path: &Path, current_time: i64) -> Result<usize,
                  lease_token = NULL,
                  updated_at = ?1
              WHERE state = 'queued'
+               AND delivery_mode = 0
                AND attempts >= ?2
                AND (lease_until IS NULL OR lease_until <= ?1)",
             params![current_time, MAX_RECOVERY_ATTEMPTS],
@@ -1020,7 +1051,7 @@ pub fn expire_stale_recovery(db_path: &Path, current_time: i64) -> Result<usize,
     let prune_before = current_time.saturating_sub(TERMINAL_RETENTION_SECONDS);
     let _ = conn.execute(
         "DELETE FROM recovery_commands
-         WHERE state != 'queued' AND updated_at <= ?1",
+         WHERE state NOT IN ('queued', 'accepted_by_provider') AND updated_at <= ?1",
         params![prune_before],
     );
     Ok(expired + stranded)
@@ -1476,7 +1507,25 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
         }
     };
 
-    let body = match encrypt_recovery_payload(stripped, &target.subscription) {
+    let Some(subscription) = target.subscription.as_ref() else {
+        finish_recovery_claim(
+            db_path,
+            &claim,
+            "queued",
+            None,
+            false,
+            Some(now().saturating_add(MAX_RECOVERY_BACKOFF_SECONDS)),
+            now(),
+        )?;
+        return Ok(json!({
+            "command_id": claim.command_id,
+            "state": "queued",
+            "delivery_mode": "until_reconnect",
+            "device_receipt_verified": false,
+        }));
+    };
+
+    let body = match encrypt_recovery_payload(stripped, subscription) {
         Ok(b) => b,
         Err(code) => {
             finish_recovery_claim(db_path, &claim, "failed", None, true, None, now())?;
@@ -1503,7 +1552,7 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
         DeliveryMode::UntilReconnect => MAX_LIFETIME_SECONDS as u32,
     };
 
-    let url = url::Url::parse(&target.subscription.endpoint).map_err(|_| "invalid_endpoint")?;
+    let url = url::Url::parse(&subscription.endpoint).map_err(|_| "invalid_endpoint")?;
     let db_for_check = db_path.to_path_buf();
     let claim_for_check = claim.clone();
     match post_allowed::post_recovery_encrypted_if(url, body, ttl, move || {
@@ -2321,6 +2370,110 @@ mod tests {
             clock = next_at;
         }
         assert!(saw_past_5m && saw_last_hour);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_a_unlink_and_delete_route_before_enqueue_and_revoke_blocks_replay() {
+        let (dir, db) = make_test_db("order_a");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (ctrl_seed, ctrl_pk) = generate_keypair();
+        let (dev_seed, dev_pk) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        let transcript = encode_receipt_transcript(
+            &parse_uuidv4(&acct).unwrap(),
+            &parse_uuidv4(&recv).unwrap(),
+            "collieim-android-trailblazer",
+            &parse_uuidv4(&install).unwrap(),
+            1,
+            &ctrl_pk,
+            true,
+            true,
+            "armed",
+        )
+        .unwrap();
+        let sig = colliesocket_recovery::sign_bytes(&dev_seed, &transcript).unwrap();
+        let receipt_bytes = serde_json::to_vec(&json!({
+            "protocol": "remote-control/v1",
+            "account_id": acct,
+            "receiver_id": recv,
+            "product": "collieim-android-trailblazer",
+            "installation_id": install,
+            "enrollment_generation": 1,
+            "controller_public_key": b64url_encode(&ctrl_pk),
+            "device_public_key": b64url_encode(&dev_pk),
+            "device_signature": b64url_encode(&sig),
+            "erase_allowed": true,
+            "erase_after_unlink_consented": true,
+            "reachability": "armed",
+            "capabilities": ["wake", "test", "status", "remote-control/v1"]
+        }))
+        .unwrap();
+        confirm_recovery_receipt_json(&db, &receipt_bytes, t0).unwrap();
+
+        // Order A: unlink AND delete messaging route FIRST (while offline).
+        unlink_recovery_grant(&db, &acct, &recv, t0 + 1).unwrap();
+        let store = open_store(&db).unwrap();
+        store
+            .connection()
+            .execute(
+                "DELETE FROM push_receivers WHERE account_id = ?1 AND receiver_id = ?2",
+                params![acct, recv],
+            )
+            .unwrap();
+        drop(store);
+
+        // THEN owner sends until_reconnect erase AFTER route is gone.
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let cmd = Command::new_with_mode(
+            Action::Erase,
+            DeliveryMode::UntilReconnect,
+            "collieim-android-trailblazer".to_owned(),
+            parse_uuidv4(&install).unwrap(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0 + 2,
+            0,
+        )
+        .unwrap();
+        let pay = encode_payload(&sign_command(&ctrl_seed, &cmd).unwrap()).unwrap();
+        let enq = enqueue_recovery_envelope(&db, &acct, &recv, &pay, t0 + 2).unwrap();
+        assert_eq!(enq["state"], "queued");
+
+        // Device reconnects and fetches pending erase via authenticated check.
+        let nonce = random_uuidv4();
+        let check_msg = encode_check_transcript(
+            &parse_uuidv4(&acct).unwrap(),
+            &parse_uuidv4(&recv).unwrap(),
+            &parse_uuidv4(&install).unwrap(),
+            1,
+            &nonce,
+        );
+        let check_sig = colliesocket_recovery::sign_bytes(&dev_seed, &check_msg).unwrap();
+        let checked = device_check_pending(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            1,
+            &b64url_encode(&nonce),
+            &b64url_encode(&check_sig),
+        )
+        .unwrap();
+        assert_eq!(checked["pending"], true);
+        assert_eq!(checked["command_id"], cmd_id);
+
+        // Revoke grant -> replay of the exact same signed receipt must be rejected!
+        revoke_recovery_grant(&db, &acct, &recv, t0 + 3).unwrap();
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 2);
+        assert_eq!(
+            confirm_recovery_receipt_json(&db, &receipt_bytes, t0 + 4).unwrap_err(),
+            "grant_revoked_replay_rejected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
