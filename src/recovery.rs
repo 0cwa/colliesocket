@@ -19,8 +19,7 @@ use crate::utils::post_allowed;
 use colliesocket_recovery::{
     b64url_decode_canonical, encode_ack_transcript, encode_check_transcript,
     encode_receipt_transcript, format_uuidv4, parse_uuidv4, random_uuidv4, strip_validated_padding,
-    verify_bytes, verify_payload, Action, DeliveryMode, MAX_LIFETIME_SECONDS, PUBLIC_KEY_BYTES,
-    SIGNATURE_BYTES,
+    verify_bytes, verify_payload, Action, DeliveryMode, PUBLIC_KEY_BYTES, SIGNATURE_BYTES,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -535,7 +534,7 @@ pub fn confirm_recovery_receipt_json(
 ///   grant survive as `link_state = 'unlinked'`, `scope = 'erase_only'`. Queued
 ///   `lock` commands are immediately invalidated; pending `erase` commands stay.
 /// - Lock-only grants (or grants without post-unlink consent) are NEVER
-///   upgraded: they are deleted and all queued commands invalidated immediately.
+///   upgraded. Keep their revocation record so the old receipt cannot re-enroll them.
 pub fn unlink_recovery_grant(
     db_path: &Path,
     account_id: &str,
@@ -551,87 +550,24 @@ pub fn unlink_recovery_grant(
         .transaction()
         .map_err(|_| "db_unavailable")?;
 
-    let grant: Option<(i64, i64)> = tx
-        .query_row(
-            "SELECT erase_allowed, erase_after_unlink_consented
-             FROM recovery_grants
-             WHERE account_id = ?1 AND receiver_id = ?2",
-            params![account_id, receiver_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| "db_unavailable")?;
-
-    let Some((erase_allowed, post_unlink)) = grant else {
-        tx.commit().map_err(|_| "db_unavailable")?;
-        return Ok(json!({
-            "account_id": account_id,
-            "receiver_id": receiver_id,
-            "outcome": "no_grant",
-        }));
-    };
-
-    if erase_allowed == 1 && post_unlink == 1 {
-        tx.execute(
-            "UPDATE recovery_grants
-             SET link_state = 'unlinked',
-                 scope = 'erase_only'
-             WHERE account_id = ?1 AND receiver_id = ?2",
-            params![account_id, receiver_id],
-        )
-        .map_err(|_| "db_unavailable")?;
-        let invalidated_locks = tx
-            .execute(
-                "UPDATE recovery_commands
-                 SET state = 'failed',
-                     envelope_json = NULL,
-                     lease_token = NULL,
-                     lease_until = NULL,
-                     updated_at = ?1
-                 WHERE account_id = ?2
-                   AND receiver_id = ?3
-                   AND state = 'queued'
-                   AND action = 'lock'",
-                params![current_time, account_id, receiver_id],
-            )
-            .map_err(|_| "db_unavailable")?;
-        tx.commit().map_err(|_| "db_unavailable")?;
-        Ok(json!({
-            "account_id": account_id,
-            "receiver_id": receiver_id,
+    let outcome = unlink_grant_in_tx(&tx, account_id, receiver_id, current_time)?;
+    tx.commit().map_err(|_| "db_unavailable")?;
+    let mut result = match outcome {
+        UnlinkOutcome::NoGrant => json!({"outcome": "no_grant"}),
+        UnlinkOutcome::EraseOnly(count) => json!({
             "outcome": "downgraded_to_erase_only",
             "link_state": "unlinked",
             "scope": "erase_only",
-            "invalidated_lock_commands": invalidated_locks,
-        }))
-    } else {
-        tx.execute(
-            "DELETE FROM recovery_grants WHERE account_id = ?1 AND receiver_id = ?2",
-            params![account_id, receiver_id],
-        )
-        .map_err(|_| "db_unavailable")?;
-        let invalidated = tx
-            .execute(
-                "UPDATE recovery_commands
-                 SET state = 'failed',
-                     envelope_json = NULL,
-                     lease_token = NULL,
-                     lease_until = NULL,
-                     updated_at = ?1
-                 WHERE account_id = ?2
-                   AND receiver_id = ?3
-                   AND state = 'queued'",
-                params![current_time, account_id, receiver_id],
-            )
-            .map_err(|_| "db_unavailable")?;
-        tx.commit().map_err(|_| "db_unavailable")?;
-        Ok(json!({
-            "account_id": account_id,
-            "receiver_id": receiver_id,
+            "invalidated_lock_commands": count,
+        }),
+        UnlinkOutcome::Revoked(count) => json!({
             "outcome": "revoked_no_post_unlink_consent",
-            "invalidated_pending_commands": invalidated,
-        }))
-    }
+            "invalidated_pending_commands": count,
+        }),
+    };
+    result["account_id"] = json!(account_id);
+    result["receiver_id"] = json!(receiver_id);
+    Ok(result)
 }
 
 /// Atomically revokes a confirmed recovery opt-in grant and invalidates all
@@ -876,15 +812,19 @@ pub(crate) fn retire_grant_on_reimport_in_tx(
     Ok(())
 }
 
-/// Transaction-internal unlink downgrade helper invoked directly by
-/// `PushStore::revoke_receiver` so ordinary route removal atomically
-/// downgrades consented erase-enabled grants without requiring a manual CLI call.
+pub(crate) enum UnlinkOutcome {
+    NoGrant,
+    EraseOnly(usize),
+    Revoked(usize),
+}
+
+/// Shared by the recovery CLI, messaging receiver removal and Signal unlink.
 pub(crate) fn unlink_grant_in_tx(
     tx: &rusqlite::Transaction<'_>,
     account_id: &str,
     receiver_id: &str,
     current_time: i64,
-) -> Result<(), &'static str> {
+) -> Result<UnlinkOutcome, &'static str> {
     let exists: Option<i64> = tx
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_grants'",
@@ -894,7 +834,7 @@ pub(crate) fn unlink_grant_in_tx(
         .optional()
         .map_err(|_| "db_unavailable")?;
     if exists.is_none() {
-        return Ok(());
+        return Ok(UnlinkOutcome::NoGrant);
     }
     let grant: Option<(i64, i64)> = tx
         .query_row(
@@ -907,7 +847,7 @@ pub(crate) fn unlink_grant_in_tx(
         .optional()
         .map_err(|_| "db_unavailable")?;
     let Some((erase_allowed, post_unlink)) = grant else {
-        return Ok(());
+        return Ok(UnlinkOutcome::NoGrant);
     };
     if erase_allowed == 1 && post_unlink == 1 {
         tx.execute(
@@ -917,13 +857,14 @@ pub(crate) fn unlink_grant_in_tx(
             params![account_id, receiver_id],
         )
         .map_err(|_| "db_unavailable")?;
-        tx.execute(
+        let count = tx.execute(
             "UPDATE recovery_commands
              SET state = 'failed', envelope_json = NULL, lease_token = NULL, lease_until = NULL, updated_at = ?1
              WHERE account_id = ?2 AND receiver_id = ?3 AND state IN ('queued', 'accepted_by_provider') AND action = 'lock'",
             params![current_time, account_id, receiver_id],
         )
         .map_err(|_| "db_unavailable")?;
+        Ok(UnlinkOutcome::EraseOnly(count))
     } else {
         tx.execute(
             "UPDATE recovery_grants
@@ -932,15 +873,15 @@ pub(crate) fn unlink_grant_in_tx(
             params![account_id, receiver_id],
         )
         .map_err(|_| "db_unavailable")?;
-        tx.execute(
+        let count = tx.execute(
             "UPDATE recovery_commands
              SET state = 'failed', envelope_json = NULL, lease_token = NULL, lease_until = NULL, updated_at = ?1
              WHERE account_id = ?2 AND receiver_id = ?3 AND state IN ('queued', 'accepted_by_provider')",
             params![current_time, account_id, receiver_id],
         )
         .map_err(|_| "db_unavailable")?;
+        Ok(UnlinkOutcome::Revoked(count))
     }
-    Ok(())
 }
 
 /// Authenticated device acknowledgment for a fetched/executed command.
@@ -2281,7 +2222,30 @@ mod tests {
         let r2 = unlink_recovery_grant(&db, &acct, &recv_lock, t0).unwrap();
         assert_eq!(r2["outcome"], "revoked_no_post_unlink_consent");
 
-        // Lock-only sibling is completely gone.
+        // The messaging route is still present when the CLI runs first.
+        // A repeated unlink must not remove the revocation record.
+        assert_eq!(
+            unlink_recovery_grant(&db, &acct, &recv_lock, t0).unwrap()["outcome"],
+            "no_grant"
+        );
+        assert_eq!(
+            confirm_recovery_grant(
+                &db,
+                &acct,
+                &recv_lock,
+                "collieim-android-trailblazer",
+                &install_lock,
+                1,
+                &pk_b64,
+                &dev_pk_b64,
+                false,
+                false,
+                "armed",
+                t0 + 1,
+            )
+            .unwrap_err(),
+            "grant_revoked_replay_rejected"
+        );
         assert_eq!(
             lookup_active_v4_receiver(&db, &acct, &recv_lock).unwrap_err(),
             "recovery_not_confirmed"
@@ -2707,7 +2671,7 @@ mod tests {
         let (dir, db) = make_test_db("sched_reg");
         let (seed, _pk) = generate_keypair();
         let t0 = now();
-        let expires = t0 + MAX_LIFETIME_SECONDS;
+        let expires = t0 + colliesocket_recovery::MAX_LIFETIME_SECONDS;
         let cmd_id = format_uuidv4(&random_uuidv4());
         let cmd = Command::new(
             Action::Lock,
