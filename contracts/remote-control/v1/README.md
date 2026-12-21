@@ -44,12 +44,13 @@ All multi-byte integers are big-endian.
 | `version` | `u8` | `1` |
 | `purpose` | `u16` length + UTF-8 bytes | Fixed `"owner-recovery"` |
 | `action` | `u8` | `1` = `lock`, `2` = `erase` (reject all others) |
+| `delivery_mode` | `u8` | `0` = `bounded_ttl` (`lock` or `erase`), `1` = `until_reconnect` (**`erase` only**; reject with `lock`) |
 | `product` | `u16` length + UTF-8 bytes | Non-empty ASCII identifier (`collieim-android`, `collieim-android-trailblazer`); reject mismatches across editions |
 | `installation_id` | 16 raw bytes | Opaque UUIDv4 bytes generated on the device during recovery enrollment |
-| `enrollment_generation` | `u64` | Strictly monotonically increasing (`>= 1`); increments on rotation, re-enrollment, restore, disable/re-enable, unlink, or account replacement |
+| `enrollment_generation` | `u64` | Strictly monotonically increasing (`>= 1`); increments on rotation, re-enrollment, restore, disable/re-enable, or account replacement |
 | `command_id` | 16 raw bytes | Unique UUIDv4 bytes per command (replay protection) |
 | `issued_at` | `i64` | Unix timestamp in seconds (UTC) |
-| `expires_at` | `i64` | Unix timestamp in seconds (UTC); must satisfy `issued_at < expires_at <= issued_at + 86400` |
+| `expires_at` | `i64` | For `bounded_ttl` (`0`): Unix seconds UTC satisfying `issued_at < expires_at <= issued_at + 86400`. For `until_reconnect` (`1`): `0` (authorization remains pending until executed, explicitly cancelled, revoked, or retired; transport wake TTL stays bounded separately). |
 
 ### Signed Binary Frame
 
@@ -76,7 +77,16 @@ Verification must use strict RFC 8032 Ed25519 verification against the enrolled 
   - `command_id` was already accepted (replay), or
   - local monotonic clock high-water exceeds `now + 60` (clock rollback).
 
-## Endpoint Refresh vs. Owner Key Rotation
+## Unlink, Erase-Only Recovery, and `until_reconnect` Tradeoffs
+
+- **Ordinary unlink** always ends messaging/account access immediately and succeeds even if the relay is completely offline. No messaging credentials or ordinary notifications are retained.
+- **No automatic erase on unlink.**
+- **Only prior explicit erase enrollment with informed post-unlink consent** can survive account unlink, automatically downgrading scope from `lock_and_erase` to `erase_only`. A `lock`-only grant is **never** upgraded on unlink — it is revoked immediately.
+- **Both orders are supported**: unlink first while offline then send erase later, OR send erase while linked then unlink before delivery.
+- **No new public admin API** and **no assumption that every bridge has an inbound URL**. Verify a supported reachability path at opt-in and distinguish `armed`, `unreachable`, and `unsupported`.
+- **Trust limit on cancellation**: an untrusted relay cannot attest that cancellation never happened. Cancellation is **best-effort until the device commits**, and the UI must show that limit before signing. Persist signed revocations/cancellations and prevent replay or rollback once observed. Do not report cancellation on the phone without evidence.
+- **`until_reconnect` durability**: the signed intent stays durable on the relay across provider acceptance or fetch interruption until executed, explicitly cancelled, revoked, or retired. Never silently extend or replay expired `bounded_ttl` commands.
+- **Relink / replacement / reinstall**: changes or clears `installation_id` or `enrollment_generation` so a pending erase can never act on a replacement installation.
 
 - **Endpoint refresh** (updating push URL, `p256dh`, `auth`, or `subscription_epoch` through the verified control channel without changing device identity or controller key): **preserves** the existing recovery grant and `enrollment_generation`. Route refresh must never grant or move authority to another installation or account.
 - **Owner key rotation** (replacing the controller Ed25519 verifying key), re-enrollment, disable/re-enable, restore, unlink, or account replacement: **invalidates** old grants immediately and strictly increments `enrollment_generation`.

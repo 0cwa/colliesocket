@@ -21,6 +21,19 @@ pub enum RecoveryCommand {
         #[arg(long, conflicts_with = "receipt_file")]
         stdin: bool,
     },
+    /// Apply account unlink semantics to a recovery grant: downgrades only
+    /// consented erase-enabled grants to erase_only; revokes lock-only grants.
+    UnlinkGrant {
+        #[arg(long)]
+        account_id: String,
+        #[arg(long)]
+        receiver_id: String,
+    },
+    /// Best-effort cancellation of a pending command on the relay.
+    Cancel {
+        #[arg(long)]
+        command_id: String,
+    },
     /// Revoke a confirmed recovery opt-in grant and invalidate queued commands.
     RevokeGrant {
         #[arg(long)]
@@ -75,6 +88,20 @@ pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
                 crate::push::now(),
             )
         }
+        RecoveryCommand::UnlinkGrant {
+            account_id,
+            receiver_id,
+        } => crate::recovery::unlink_recovery_grant(
+            std::path::Path::new(crate::config::get_db()),
+            account_id,
+            receiver_id,
+            crate::push::now(),
+        ),
+        RecoveryCommand::Cancel { command_id } => crate::recovery::cancel_recovery_command(
+            std::path::Path::new(crate::config::get_db()),
+            command_id,
+            crate::push::now(),
+        ),
         RecoveryCommand::RevokeGrant {
             account_id,
             receiver_id,

@@ -46,11 +46,40 @@ impl Action {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    BoundedTtl = 0,
+    UntilReconnect = 1,
+}
+
+impl DeliveryMode {
+    pub fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_byte(b: u8) -> Result<Self, RecoveryError> {
+        match b {
+            0 => Ok(Self::BoundedTtl),
+            1 => Ok(Self::UntilReconnect),
+            _ => Err(RecoveryError::UnknownDeliveryMode),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BoundedTtl => "bounded_ttl",
+            Self::UntilReconnect => "until_reconnect",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     pub version: u8,
     pub purpose: String,
     pub action: Action,
+    pub delivery_mode: DeliveryMode,
     pub product: String,
     pub installation_id: [u8; 16],
     pub enrollment_generation: u64,
@@ -69,10 +98,34 @@ impl Command {
         issued_at: i64,
         expires_at: i64,
     ) -> Result<Self, RecoveryError> {
+        Self::new_with_mode(
+            action,
+            DeliveryMode::BoundedTtl,
+            product,
+            installation_id,
+            enrollment_generation,
+            command_id,
+            issued_at,
+            expires_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_mode(
+        action: Action,
+        delivery_mode: DeliveryMode,
+        product: String,
+        installation_id: [u8; 16],
+        enrollment_generation: u64,
+        command_id: [u8; 16],
+        issued_at: i64,
+        expires_at: i64,
+    ) -> Result<Self, RecoveryError> {
         let cmd = Self {
             version: VERSION,
             purpose: PURPOSE.to_owned(),
             action,
+            delivery_mode,
             product,
             installation_id,
             enrollment_generation,
@@ -91,6 +144,9 @@ impl Command {
         if self.purpose != PURPOSE {
             return Err(RecoveryError::WrongPurpose);
         }
+        if self.delivery_mode == DeliveryMode::UntilReconnect && self.action != Action::Erase {
+            return Err(RecoveryError::UntilReconnectEraseOnly);
+        }
         if !is_valid_product(&self.product) {
             return Err(RecoveryError::InvalidProduct);
         }
@@ -100,35 +156,59 @@ impl Command {
         if self.enrollment_generation < 1 {
             return Err(RecoveryError::InvalidGeneration);
         }
-        if self.expires_at <= self.issued_at {
-            return Err(RecoveryError::NonPositiveLifetime);
-        }
-        if self
-            .expires_at
-            .checked_sub(self.issued_at)
-            .map_or(true, |d| d > MAX_LIFETIME_SECONDS)
-        {
-            return Err(RecoveryError::LifetimeTooLong);
+        match self.delivery_mode {
+            DeliveryMode::BoundedTtl => {
+                if self.expires_at <= self.issued_at {
+                    return Err(RecoveryError::NonPositiveLifetime);
+                }
+                if self
+                    .expires_at
+                    .checked_sub(self.issued_at)
+                    .map_or(true, |d| d > MAX_LIFETIME_SECONDS)
+                {
+                    return Err(RecoveryError::LifetimeTooLong);
+                }
+            }
+            DeliveryMode::UntilReconnect => {
+                if self.expires_at != 0 {
+                    return Err(RecoveryError::InvalidUntilReconnectExpiry);
+                }
+            }
         }
         Ok(())
     }
 
     pub fn validate_time(&self, now: i64) -> Result<(), RecoveryError> {
-        if self.expires_at <= self.issued_at {
-            return Err(RecoveryError::NonPositiveLifetime);
-        }
-        if self
-            .expires_at
-            .checked_sub(self.issued_at)
-            .map_or(true, |d| d > MAX_LIFETIME_SECONDS)
-        {
-            return Err(RecoveryError::LifetimeTooLong);
-        }
-        if self.issued_at > now.saturating_add(CLOCK_TOLERANCE_SECONDS) {
-            return Err(RecoveryError::FutureCommand);
-        }
-        if now >= self.expires_at {
-            return Err(RecoveryError::Expired);
+        match self.delivery_mode {
+            DeliveryMode::BoundedTtl => {
+                if self.expires_at <= self.issued_at {
+                    return Err(RecoveryError::NonPositiveLifetime);
+                }
+                if self
+                    .expires_at
+                    .checked_sub(self.issued_at)
+                    .map_or(true, |d| d > MAX_LIFETIME_SECONDS)
+                {
+                    return Err(RecoveryError::LifetimeTooLong);
+                }
+                if self.issued_at > now.saturating_add(CLOCK_TOLERANCE_SECONDS) {
+                    return Err(RecoveryError::FutureCommand);
+                }
+                if now >= self.expires_at {
+                    return Err(RecoveryError::Expired);
+                }
+            }
+            DeliveryMode::UntilReconnect => {
+                if self.action != Action::Erase {
+                    return Err(RecoveryError::UntilReconnectEraseOnly);
+                }
+                if self.expires_at != 0 {
+                    return Err(RecoveryError::InvalidUntilReconnectExpiry);
+                }
+                if self.issued_at > now.saturating_add(CLOCK_TOLERANCE_SECONDS) {
+                    return Err(RecoveryError::FutureCommand);
+                }
+            }
         }
         Ok(())
     }
@@ -150,6 +230,9 @@ pub enum RecoveryError {
     WrongVersion,
     WrongPurpose,
     UnknownAction,
+    UnknownDeliveryMode,
+    UntilReconnectEraseOnly,
+    InvalidUntilReconnectExpiry,
     InvalidProduct,
     InvalidUuidV4,
     InvalidGeneration,
@@ -180,6 +263,9 @@ impl RecoveryError {
             Self::WrongVersion => "wrong_version",
             Self::WrongPurpose => "wrong_purpose",
             Self::UnknownAction => "unknown_action",
+            Self::UnknownDeliveryMode => "unknown_delivery_mode",
+            Self::UntilReconnectEraseOnly => "until_reconnect_erase_only",
+            Self::InvalidUntilReconnectExpiry => "invalid_until_reconnect_expiry",
             Self::InvalidProduct => "invalid_product",
             Self::InvalidUuidV4 => "invalid_uuidv4",
             Self::InvalidGeneration => "invalid_generation",
@@ -305,12 +391,13 @@ pub fn encode_transcript(cmd: &Command) -> Result<Vec<u8>, RecoveryError> {
     let purpose = cmd.purpose.as_bytes();
     let product = cmd.product.as_bytes();
     let mut out =
-        Vec::with_capacity(MAGIC.len() + 1 + 2 + purpose.len() + 1 + 2 + product.len() + 56);
+        Vec::with_capacity(MAGIC.len() + 1 + 2 + purpose.len() + 2 + 2 + product.len() + 56);
     out.extend_from_slice(MAGIC);
     out.push(cmd.version);
     out.extend_from_slice(&(purpose.len() as u16).to_be_bytes());
     out.extend_from_slice(purpose);
     out.push(cmd.action.as_byte());
+    out.push(cmd.delivery_mode.as_byte());
     out.extend_from_slice(&(product.len() as u16).to_be_bytes());
     out.extend_from_slice(product);
     out.extend_from_slice(&cmd.installation_id);
@@ -352,11 +439,16 @@ pub fn decode_transcript(data: &[u8]) -> Result<(Command, usize), RecoveryError>
         return Err(RecoveryError::WrongPurpose);
     }
 
-    if pos + 1 > data.len() {
+    if pos + 2 > data.len() {
         return Err(RecoveryError::Truncated);
     }
     let action = Action::from_byte(data[pos])?;
     pos += 1;
+    let delivery_mode = DeliveryMode::from_byte(data[pos])?;
+    pos += 1;
+    if delivery_mode == DeliveryMode::UntilReconnect && action != Action::Erase {
+        return Err(RecoveryError::UntilReconnectEraseOnly);
+    }
 
     if pos + 2 > data.len() {
         return Err(RecoveryError::Truncated);
@@ -405,6 +497,7 @@ pub fn decode_transcript(data: &[u8]) -> Result<(Command, usize), RecoveryError>
         version,
         purpose: purpose.to_owned(),
         action,
+        delivery_mode,
         product: product.to_owned(),
         installation_id,
         enrollment_generation,
@@ -466,11 +559,12 @@ pub fn encode_payload(frame: &[u8]) -> Result<Vec<u8>, RecoveryError> {
     Ok(bytes)
 }
 
-fn parse_strict_wrapper(payload_bytes: &[u8]) -> Result<Vec<u8>, RecoveryError> {
+/// Bounds padded plaintext at 3993 bytes, strips only trailing ASCII spaces
+/// (`0x20`), and enforces the 3072-byte JSON cap before encryption or parsing.
+pub fn strip_validated_padding(payload_bytes: &[u8]) -> Result<&[u8], RecoveryError> {
     if payload_bytes.len() > MAX_PLAINTEXT_BYTES {
         return Err(RecoveryError::PayloadTooLarge);
     }
-    // Strip only contract ASCII space (0x20) trailing padding.
     let mut end = payload_bytes.len();
     while end > 0 && payload_bytes[end - 1] == b' ' {
         end -= 1;
@@ -479,6 +573,11 @@ fn parse_strict_wrapper(payload_bytes: &[u8]) -> Result<Vec<u8>, RecoveryError> 
     if trimmed_bytes.len() > MAX_JSON_BYTES {
         return Err(RecoveryError::PayloadTooLarge);
     }
+    Ok(trimmed_bytes)
+}
+
+fn parse_strict_wrapper(payload_bytes: &[u8]) -> Result<Vec<u8>, RecoveryError> {
+    let trimmed_bytes = strip_validated_padding(payload_bytes)?;
     if trimmed_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(RecoveryError::Bom);
     }

@@ -34,6 +34,8 @@ MAX_PLAINTEXT_BYTES = 3993
 PRODUCT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 ACTION_TO_BYTE = {"lock": 1, "erase": 2}
 BYTE_TO_ACTION = {1: "lock", 2: "erase"}
+DELIVERY_MODE_TO_BYTE = {"bounded_ttl": 0, "until_reconnect": 1}
+BYTE_TO_DELIVERY_MODE = {0: "bounded_ttl", 1: "until_reconnect"}
 
 
 def b64url_encode(data: bytes) -> str:
@@ -70,6 +72,7 @@ def encode_transcript(cmd: dict[str, Any]) -> bytes:
     version = cmd["version"]
     purpose = cmd["purpose"]
     action = cmd["action"]
+    delivery_mode = cmd.get("delivery_mode", "bounded_ttl")
     product = cmd["product"]
     installation_id = parse_uuidv4(cmd["installation_id"])
     generation = cmd["enrollment_generation"]
@@ -83,6 +86,10 @@ def encode_transcript(cmd: dict[str, Any]) -> bytes:
         raise ValueError("wrong_purpose")
     if action not in ACTION_TO_BYTE:
         raise ValueError("unknown_action")
+    if delivery_mode not in DELIVERY_MODE_TO_BYTE:
+        raise ValueError("unknown_delivery_mode")
+    if delivery_mode == "until_reconnect" and action != "erase":
+        raise ValueError("until_reconnect_erase_only")
     if not PRODUCT_RE.fullmatch(product) or len(product.encode("utf-8")) > MAX_PRODUCT_BYTES:
         raise ValueError("invalid_product")
     if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
@@ -98,6 +105,7 @@ def encode_transcript(cmd: dict[str, Any]) -> bytes:
             struct.pack(">H", len(purpose_bytes)),
             purpose_bytes,
             struct.pack(">B", ACTION_TO_BYTE[action]),
+            struct.pack(">B", DELIVERY_MODE_TO_BYTE[delivery_mode]),
             struct.pack(">H", len(product_bytes)),
             product_bytes,
             installation_id,
@@ -133,13 +141,21 @@ def decode_transcript(data: bytes) -> tuple[dict[str, Any], int]:
     if purpose != PURPOSE:
         raise ValueError("wrong_purpose")
 
-    if pos + 1 > len(data):
+    if pos + 2 > len(data):
         raise ValueError("truncated")
     action_byte = data[pos]
     pos += 1
     if action_byte not in BYTE_TO_ACTION:
         raise ValueError("unknown_action")
     action = BYTE_TO_ACTION[action_byte]
+
+    mode_byte = data[pos]
+    pos += 1
+    if mode_byte not in BYTE_TO_DELIVERY_MODE:
+        raise ValueError("unknown_delivery_mode")
+    delivery_mode = BYTE_TO_DELIVERY_MODE[mode_byte]
+    if delivery_mode == "until_reconnect" and action != "erase":
+        raise ValueError("until_reconnect_erase_only")
 
     if pos + 2 > len(data):
         raise ValueError("truncated")
@@ -172,6 +188,7 @@ def decode_transcript(data: bytes) -> tuple[dict[str, Any], int]:
         "version": version,
         "purpose": purpose,
         "action": action,
+        "delivery_mode": delivery_mode,
         "product": product,
         "installation_id": installation_id,
         "enrollment_generation": generation,
@@ -248,14 +265,22 @@ def verify_payload(
         raise ValueError("installation_mismatch")
     if cmd["enrollment_generation"] != expected_generation:
         raise ValueError("generation_mismatch")
-    if cmd["expires_at"] <= cmd["issued_at"]:
-        raise ValueError("non_positive_lifetime")
-    if cmd["expires_at"] - cmd["issued_at"] > MAX_LIFETIME_SECONDS:
-        raise ValueError("lifetime_too_long")
-    if cmd["issued_at"] > now + CLOCK_TOLERANCE_SECONDS:
-        raise ValueError("future_command")
-    if now >= cmd["expires_at"]:
-        raise ValueError("expired")
+    if cmd["delivery_mode"] == "bounded_ttl":
+        if cmd["expires_at"] <= cmd["issued_at"]:
+            raise ValueError("non_positive_lifetime")
+        if cmd["expires_at"] - cmd["issued_at"] > MAX_LIFETIME_SECONDS:
+            raise ValueError("lifetime_too_long")
+        if cmd["issued_at"] > now + CLOCK_TOLERANCE_SECONDS:
+            raise ValueError("future_command")
+        if now >= cmd["expires_at"]:
+            raise ValueError("expired")
+    else:
+        if cmd["action"] != "erase":
+            raise ValueError("until_reconnect_erase_only")
+        if cmd["expires_at"] != 0:
+            raise ValueError("invalid_until_reconnect_expiry")
+        if cmd["issued_at"] > now + CLOCK_TOLERANCE_SECONDS:
+            raise ValueError("future_command")
     return cmd
 
 
@@ -290,6 +315,7 @@ def generate_fixtures() -> dict[str, Any]:
 
     def make_cmd(
         action: str = "lock",
+        delivery_mode: str = "bounded_ttl",
         product: str = "collieim-android-trailblazer",
         installation_id: str = install_id,
         generation: int = 1,
@@ -301,6 +327,7 @@ def generate_fixtures() -> dict[str, Any]:
             "version": 1,
             "purpose": PURPOSE,
             "action": action,
+            "delivery_mode": delivery_mode,
             "product": product,
             "installation_id": installation_id,
             "enrollment_generation": generation,
@@ -314,6 +341,7 @@ def generate_fixtures() -> dict[str, Any]:
         ("valid_lock_stable", make_cmd(action="lock", product="collieim-android", command_id="99999999-8888-4777-8666-555555555552")),
         ("valid_erase_trailblazer", make_cmd(action="erase", generation=2, command_id="99999999-8888-4777-8666-555555555553")),
         ("valid_max_24h_window", make_cmd(action="lock", issued_at=now, expires_at=now + 86_400, command_id="99999999-8888-4777-8666-555555555554")),
+        ("valid_erase_until_reconnect", make_cmd(action="erase", delivery_mode="until_reconnect", generation=2, issued_at=now - 100_000, expires_at=0, command_id="99999999-8888-4777-8666-555555555555")),
     ]
 
     positive = []
@@ -354,7 +382,7 @@ def generate_fixtures() -> dict[str, Any]:
         MAGIC
         + struct.pack(">BH", 1, len(b"wrong-purpose"))
         + b"wrong-purpose"
-        + struct.pack(">BH", 1, len(b"collieim-android-trailblazer"))
+        + struct.pack(">BBH", 1, 0, len(b"collieim-android-trailblazer"))
         + b"collieim-android-trailblazer"
         + parse_uuidv4(install_id)
         + struct.pack(">Q", 1)
@@ -367,7 +395,7 @@ def generate_fixtures() -> dict[str, Any]:
         MAGIC
         + struct.pack(">BH", 1, len(PURPOSE))
         + PURPOSE.encode("utf-8")
-        + struct.pack(">BH", 3, len(b"collieim-android-trailblazer"))
+        + struct.pack(">BBH", 3, 0, len(b"collieim-android-trailblazer"))
         + b"collieim-android-trailblazer"
         + parse_uuidv4(install_id)
         + struct.pack(">Q", 1)
@@ -375,6 +403,19 @@ def generate_fixtures() -> dict[str, Any]:
         + struct.pack(">qq", now - 10, now + 3600)
     )
     unknown_action_frame = unknown_action_transcript + bad_magic_priv.sign(unknown_action_transcript)
+
+    lock_until_reconnect_transcript = (
+        MAGIC
+        + struct.pack(">BH", 1, len(PURPOSE))
+        + PURPOSE.encode("utf-8")
+        + struct.pack(">BBH", 1, 1, len(b"collieim-android-trailblazer"))
+        + b"collieim-android-trailblazer"
+        + parse_uuidv4(install_id)
+        + struct.pack(">Q", 1)
+        + parse_uuidv4("99999999-8888-4777-8666-555555555556")
+        + struct.pack(">qq", now - 10, 0)
+    )
+    lock_until_reconnect_frame = lock_until_reconnect_transcript + bad_magic_priv.sign(lock_until_reconnect_transcript)
 
     _, wrong_signer_b64, _ = sign_case(wrong_seed, base_cmd)
     _, expired_b64, _ = sign_case(owner_seed, make_cmd(issued_at=now - 7200, expires_at=now - 1))
@@ -414,6 +455,7 @@ def generate_fixtures() -> dict[str, Any]:
         neg_entry("wrong_version", {"protocol": PROTOCOL_DISCRIMINANT, "command": b64url_encode(wrong_version_frame)}, "wrong_version"),
         neg_entry("wrong_purpose", {"protocol": PROTOCOL_DISCRIMINANT, "command": b64url_encode(wrong_purpose_frame)}, "wrong_purpose"),
         neg_entry("unknown_action", {"protocol": PROTOCOL_DISCRIMINANT, "command": b64url_encode(unknown_action_frame)}, "unknown_action"),
+        neg_entry("lock_until_reconnect_rejected", {"protocol": PROTOCOL_DISCRIMINANT, "command": b64url_encode(lock_until_reconnect_frame)}, "until_reconnect_erase_only"),
         neg_entry("trailing_garbage", {"protocol": PROTOCOL_DISCRIMINANT, "command": b64url_encode(trailing)}, "invalid_signature"),
         neg_entry("truncated_frame", {"protocol": PROTOCOL_DISCRIMINANT, "command": b64url_encode(truncated)}, "truncated"),
         neg_entry("wrong_protocol", {"protocol": "remote-control/v2", "command": base_b64}, "wrong_protocol"),
