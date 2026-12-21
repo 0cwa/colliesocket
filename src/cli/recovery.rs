@@ -13,6 +13,21 @@ use std::path::PathBuf;
 /// target/action/deadline preview.
 #[derive(Subcommand)]
 pub enum RecoveryCommand {
+    /// Confirm a separate verified remote-control/v1 recovery opt-in receipt
+    /// for an active v4 receiver without altering the frozen v4 receipt.
+    ConfirmGrant {
+        #[arg(long, value_name = "FILE", conflicts_with = "stdin")]
+        receipt_file: Option<PathBuf>,
+        #[arg(long, conflicts_with = "receipt_file")]
+        stdin: bool,
+    },
+    /// Revoke a confirmed recovery opt-in grant and invalidate queued commands.
+    RevokeGrant {
+        #[arg(long)]
+        account_id: String,
+        #[arg(long)]
+        receiver_id: String,
+    },
     /// Relay a pre-authorized remote-control/v1 envelope to one confirmed active v4 receiver.
     Relay {
         #[arg(long)]
@@ -38,6 +53,37 @@ pub enum RecoveryCommand {
 
 pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
     match command {
+        RecoveryCommand::ConfirmGrant {
+            receipt_file,
+            stdin,
+        } => {
+            let receipt_bytes = if let Some(path) = receipt_file {
+                fs::read(path).map_err(|_| "receipt_read_failed")?
+            } else if *stdin {
+                let mut buf = Vec::new();
+                std::io::stdin()
+                    .take(4096)
+                    .read_to_end(&mut buf)
+                    .map_err(|_| "receipt_read_failed")?;
+                buf
+            } else {
+                return Err("missing_receipt_input");
+            };
+            crate::recovery::confirm_recovery_receipt_json(
+                std::path::Path::new(crate::config::get_db()),
+                &receipt_bytes,
+                crate::push::now(),
+            )
+        }
+        RecoveryCommand::RevokeGrant {
+            account_id,
+            receiver_id,
+        } => crate::recovery::revoke_recovery_grant(
+            std::path::Path::new(crate::config::get_db()),
+            account_id,
+            receiver_id,
+            crate::push::now(),
+        ),
         RecoveryCommand::Relay {
             account_id,
             receiver_id,

@@ -190,6 +190,122 @@ pub fn confirm_recovery_grant(
     Ok(())
 }
 
+/// Revokes a confirmed recovery opt-in grant for `(account_id, receiver_id)`
+/// and immediately invalidates any still-queued recovery commands for that
+/// route (clearing their stored envelopes).
+pub fn revoke_recovery_grant(
+    db_path: &Path,
+    account_id: &str,
+    receiver_id: &str,
+    current_time: i64,
+) -> Result<Value, &'static str> {
+    if parse_uuidv4(account_id).is_err() || parse_uuidv4(receiver_id).is_err() {
+        return Err("invalid_target");
+    }
+    let store = open_store(db_path)?;
+    let conn = store.connection();
+    let deleted = conn
+        .execute(
+            "DELETE FROM recovery_grants WHERE account_id = ?1 AND receiver_id = ?2",
+            params![account_id, receiver_id],
+        )
+        .map_err(|_| "db_unavailable")?;
+    let invalidated = conn
+        .execute(
+            "UPDATE recovery_commands
+             SET state = 'failed',
+                 envelope_json = NULL,
+                 lease_token = NULL,
+                 lease_until = NULL,
+                 updated_at = ?1
+             WHERE account_id = ?2
+               AND receiver_id = ?3
+               AND state = 'queued'",
+            params![current_time, account_id, receiver_id],
+        )
+        .map_err(|_| "db_unavailable")?;
+    Ok(json!({
+        "account_id": account_id,
+        "receiver_id": receiver_id,
+        "grant_revoked": deleted > 0,
+        "invalidated_pending_commands": invalidated,
+    }))
+}
+
+/// Validates and records a separate `remote-control/v1` recovery opt-in receipt
+/// JSON without altering the frozen `encrypted-push/v4` receipt.
+pub fn confirm_recovery_receipt_json(
+    db_path: &Path,
+    receipt_bytes: &[u8],
+    confirmed_at: i64,
+) -> Result<Value, &'static str> {
+    if receipt_bytes.len() > 3072 {
+        return Err("receipt_too_large");
+    }
+    let obj: Value = serde_json::from_slice(receipt_bytes).map_err(|_| "invalid_receipt")?;
+    let map = obj.as_object().ok_or("invalid_receipt")?;
+    if map.get("protocol").and_then(Value::as_str) != Some("remote-control/v1") {
+        return Err("wrong_protocol");
+    }
+    let account_id = map
+        .get("account_id")
+        .and_then(Value::as_str)
+        .ok_or("invalid_receipt")?;
+    let receiver_id = map
+        .get("receiver_id")
+        .and_then(Value::as_str)
+        .ok_or("invalid_receipt")?;
+    let product = map
+        .get("product")
+        .and_then(Value::as_str)
+        .ok_or("invalid_receipt")?;
+    let installation_id = map
+        .get("installation_id")
+        .and_then(Value::as_str)
+        .ok_or("invalid_receipt")?;
+    let enrollment_generation = map
+        .get("enrollment_generation")
+        .and_then(Value::as_u64)
+        .ok_or("invalid_receipt")?;
+    let controller_public_key = map
+        .get("controller_public_key")
+        .and_then(Value::as_str)
+        .ok_or("invalid_receipt")?;
+    let pk_bytes = colliesocket_recovery::b64url_decode_canonical(controller_public_key)
+        .map_err(|_| "invalid_public_key")?;
+    if pk_bytes.len() != colliesocket_recovery::PUBLIC_KEY_BYTES {
+        return Err("invalid_public_key");
+    }
+    let caps = map
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .ok_or("invalid_receipt")?;
+    if !caps.iter().any(|v| v.as_str() == Some("remote-control/v1")) {
+        return Err("capability_missing");
+    }
+
+    confirm_recovery_grant(
+        db_path,
+        account_id,
+        receiver_id,
+        product,
+        installation_id,
+        enrollment_generation,
+        controller_public_key,
+        confirmed_at,
+    )?;
+
+    Ok(json!({
+        "protocol": "remote-control/v1",
+        "account_id": account_id,
+        "receiver_id": receiver_id,
+        "product": product,
+        "installation_id": installation_id,
+        "enrollment_generation": enrollment_generation,
+        "status": "confirmed",
+    }))
+}
+
 /// Looks up exactly one confirmed active `encrypted_v4` receiver for
 /// `(account_id, receiver_id)` **that also has a separate confirmed recovery
 /// opt-in receipt in `recovery_grants`**. Rejects legacy, unconfirmed, stale,
@@ -1098,6 +1214,80 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "stale");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipt_confirm_endpoint_refresh_preserves_grant_and_revoke_invalidates_pending() {
+        let (dir, db) = make_test_db("lifecycle");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (seed, pk) = generate_keypair();
+        let pk_b64 = colliesocket_recovery::b64url_encode(&pk);
+        let t0 = 1_766_300_000;
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+
+        // Confirm via the production receipt JSON validator (no direct SQLite grant insert).
+        let receipt = json!({
+            "protocol": "remote-control/v1",
+            "account_id": acct,
+            "receiver_id": recv,
+            "product": "collieim-android-trailblazer",
+            "installation_id": install,
+            "enrollment_generation": 1,
+            "controller_public_key": pk_b64,
+            "capabilities": ["wake", "test", "status", "remote-control/v1"]
+        });
+        let receipt_bytes = serde_json::to_vec(&receipt).unwrap();
+        let confirmed = confirm_recovery_receipt_json(&db, &receipt_bytes, t0).unwrap();
+        assert_eq!(confirmed["status"], "confirmed");
+
+        // Enqueue a valid lock command against epoch 1.
+        let cmd1_id = format_uuidv4(&random_uuidv4());
+        let cmd1 = Command::new(
+            Action::Lock,
+            "collieim-android-trailblazer".to_owned(),
+            parse_uuidv4(&install).unwrap(),
+            1,
+            parse_uuidv4(&cmd1_id).unwrap(),
+            t0,
+            t0 + 3600,
+        )
+        .unwrap();
+        let payload1 = encode_payload(&sign_command(&seed, &cmd1).unwrap()).unwrap();
+        let enq1 = enqueue_recovery_envelope(&db, &acct, &recv, &payload1, t0).unwrap();
+        assert_eq!(enq1["state"], "queued");
+
+        // Legitimate endpoint refresh (epoch 1 -> 2, generation updated) preserves the grant.
+        seed_active_v4_route(&db, &acct, &recv, "gen-1-refreshed", 2);
+        let refreshed_target = lookup_active_v4_receiver(&db, &acct, &recv).unwrap();
+        assert_eq!(refreshed_target.installation_id, install);
+        assert_eq!(refreshed_target.enrollment_generation, 1);
+        assert_eq!(refreshed_target.subscription_epoch, 2);
+
+        // Revoking the grant removes confirmation and immediately invalidates pending cmd1.
+        let revoked = revoke_recovery_grant(&db, &acct, &recv, t0 + 10).unwrap();
+        assert_eq!(revoked["grant_revoked"], true);
+        assert_eq!(revoked["invalidated_pending_commands"], 1);
+        assert_eq!(
+            lookup_active_v4_receiver(&db, &acct, &recv).unwrap_err(),
+            "recovery_not_confirmed"
+        );
+
+        let store = open_store(&db).unwrap();
+        let (state, env): (String, Option<String>) = store
+            .connection()
+            .query_row(
+                "SELECT state, envelope_json FROM recovery_commands WHERE command_id = ?1",
+                params![cmd1_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert!(env.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
