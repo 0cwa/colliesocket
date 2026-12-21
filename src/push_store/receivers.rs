@@ -50,6 +50,8 @@ CREATE TABLE receiver_pairing_targets(
  session_id TEXT PRIMARY KEY NOT NULL REFERENCES pairing_sessions(session_id) ON DELETE CASCADE,
  account_id TEXT NOT NULL, generation TEXT NOT NULL
 );
+";
+pub(super) const GUARDS: &str = "
 CREATE TRIGGER receiver_bridge_insert_guard BEFORE INSERT ON connections
  WHEN EXISTS(SELECT 1 FROM receiver_bridges WHERE account_id=NEW.uuid)
  BEGIN SELECT RAISE(ABORT,'encrypted_enrollment_required'); END;
@@ -64,8 +66,31 @@ CREATE TRIGGER receiver_bridge_delete_guard BEFORE DELETE ON connections
  BEGIN SELECT RAISE(ABORT,'encrypted_enrollment_required'); END;
 ";
 
+pub(super) fn migrate_bridges(tx: &Transaction<'_>, version: u32) -> Result<()> {
+    if version == 7 {
+        tx.execute_batch(
+            "DROP TRIGGER receiver_bridge_insert_guard;
+        DROP TRIGGER receiver_bridge_update_guard;
+        DROP TRIGGER receiver_bridge_delete_guard;",
+        )?;
+    }
+    tx.execute_batch("CREATE TABLE bridges_v8(
+        account_id TEXT PRIMARY KEY NOT NULL REFERENCES connections(uuid),
+        primary_receiver_id TEXT, molly_endpoint TEXT,
+        device_id INTEGER NOT NULL, password TEXT NOT NULL, generation TEXT NOT NULL,
+        CHECK ((primary_receiver_id IS NULL) != (molly_endpoint IS NULL)),
+        FOREIGN KEY(account_id,primary_receiver_id) REFERENCES push_receivers(account_id,receiver_id) DEFERRABLE INITIALLY DEFERRED
+    );
+    INSERT INTO bridges_v8(account_id,primary_receiver_id,device_id,password,generation)
+        SELECT account_id,primary_receiver_id,device_id,password,generation FROM receiver_bridges;
+    DROP TABLE receiver_bridges;
+    ALTER TABLE bridges_v8 RENAME TO receiver_bridges;")?;
+    tx.execute_batch(GUARDS)?;
+    Ok(())
+}
+
 pub(super) fn verify_schema(db: &Connection) -> Result<()> {
-    db.prepare("SELECT b.primary_receiver_id,b.device_id,b.password,b.generation,r.label,r.subscription_json,r.control_key,r.import_id,r.import_seq,r.generation,r.last_control_digest,r.control_status_at,k.request_digest,k.key_digest,k.disposition,q.receiver_generation,q.event_json,q.next_attempt_at,q.lease_token,t.generation
+    db.prepare("SELECT b.molly_endpoint,b.primary_receiver_id,b.device_id,b.password,b.generation,r.label,r.subscription_json,r.control_key,r.import_id,r.import_seq,r.generation,r.last_control_digest,r.control_status_at,k.request_digest,k.key_digest,k.disposition,q.receiver_generation,q.event_json,q.next_attempt_at,q.lease_token,t.generation
                 FROM receiver_bridges b,push_receivers r,receiver_enrollment_requests k,receiver_push_queue q,receiver_pairing_targets t LIMIT 0")?;
     let guards: u32 = db.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE type='trigger'
@@ -160,6 +185,11 @@ fn receipt(
         .transpose()
 }
 
+fn matches_molly_endpoint(db: &Connection, account: &str, endpoint: &str) -> Result<bool> {
+    let molly: Option<String> = db.query_row("SELECT molly_endpoint FROM receiver_bridges WHERE account_id=?1 AND molly_endpoint IS NOT NULL", [account], |r|r.get(0)).optional()?;
+    Ok(molly.is_some_and(|url| url::Url::parse(&url).ok() == url::Url::parse(endpoint).ok()))
+}
+
 pub(super) fn install(
     tx: &Transaction<'_>,
     enrollment: &ReceiverEnrollment,
@@ -191,6 +221,9 @@ pub(super) fn install(
         )
         .optional()?;
     let disposition = if enrollment.password.is_some() {
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM receiver_bridges WHERE account_id=?1 AND molly_endpoint IS NOT NULL)", [account], |r| r.get::<_,bool>(0))? {
+            return Err(StoreError::EpochConflict);
+        }
         if primary
             .as_ref()
             .is_some_and(|(id, state)| id != receiver && state != "revoked")
@@ -243,6 +276,9 @@ pub(super) fn install(
         EnrollmentDisposition::Created
     };
 
+    if matches_molly_endpoint(tx, account, &enrollment.subscription.endpoint)? {
+        return Err(StoreError::InvalidEnrollment);
+    }
     let other_key: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM encrypted_subscriptions WHERE account_id=?1 AND control_key=?2)",
         params![account,enrollment.control_key], |r| r.get(0),
@@ -604,6 +640,9 @@ impl PushStore {
         };
         let mut subscription: Subscription = serde_json::from_str(&json)?;
         if update.subscription_epoch > subscription.subscription_epoch {
+            if matches_molly_endpoint(&tx, &co.uuid, &update.subscription.endpoint)? {
+                return Ok(());
+            }
             subscription
                 .endpoint
                 .clone_from(&update.subscription.endpoint);
@@ -655,5 +694,81 @@ impl PushStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+pub(super) fn cancel_offers(tx: &Transaction<'_>, account: &str) -> Result<()> {
+    tx.execute("UPDATE pairing_sessions SET state='cancelled',private_key=NULL,offer_json=NULL
+        WHERE state='active' AND session_id IN (SELECT session_id FROM receiver_pairing_targets WHERE account_id=?1)", [account])?;
+    Ok(())
+}
+
+impl PushStore {
+    /// An explicit replacement invalidates every old receiver, offer and socket,
+    /// even when the operator reimports identical Signal credentials.
+    pub(crate) fn register_molly(
+        &mut self,
+        co: &crate::db::Connection,
+        replace: bool,
+    ) -> Result<String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let account = &co.uuid;
+        let generation = token()?;
+        let now = crate::push::now();
+        if replace {
+            let changed = tx.execute("UPDATE receiver_bridges SET device_id=?2,password=?3,molly_endpoint=?4,generation=?5
+                WHERE account_id=?1 AND molly_endpoint IS NOT NULL",
+                params![account,co.device_id,co.password,co.endpoint,generation])?;
+            if changed != 1 {
+                return Err(StoreError::SubscriptionMissing);
+            }
+            cancel_offers(&tx, account)?;
+            tx.execute("DELETE FROM push_receivers WHERE account_id=?1", [account])?;
+            if tx.execute(
+                "UPDATE connections SET device_id=?2,password=?3,last_registration=?4,forbidden=0
+                WHERE uuid=?1 AND (forbidden=0 OR device_id IS NOT ?2 OR password IS NOT ?3)",
+                params![account, co.device_id, co.password, now],
+            )? != 1
+            {
+                return Err(StoreError::InvalidEnrollment);
+            }
+        } else {
+            if tx.query_row("SELECT count(*) FROM (SELECT account_id FROM encrypted_subscriptions UNION SELECT account_id FROM receiver_bridges)",[],|r|row_count(r,0))? >= MAX_ACCOUNTS {
+                return Err(StoreError::CapacityExceeded);
+            }
+            if tx.execute("INSERT INTO connections(uuid,device_id,password,endpoint,forbidden,last_registration)
+                SELECT ?1,?2,?3,?4,0,?5 WHERE NOT EXISTS(SELECT 1 FROM connections WHERE uuid=?1)",
+                params![account,co.device_id,co.password,BRIDGE_ENDPOINT,now])? != 1 {
+                return Err(StoreError::EpochConflict);
+            }
+            tx.execute("INSERT INTO receiver_bridges(account_id,device_id,password,molly_endpoint,generation)
+                VALUES(?1,?2,?3,?4,?5)",params![account,co.device_id,co.password,co.endpoint,generation])?;
+        }
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    /// Keep authorization and the bounded request inside one writer transaction
+    /// so removal or replacement cannot race a wake to the old endpoint.
+    pub(crate) async fn wake_molly(&mut self, account: &str, generation: &str) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let endpoint: Option<String> = tx.query_row(
+            "SELECT b.molly_endpoint FROM receiver_bridges b JOIN connections c ON b.account_id=c.uuid
+             WHERE b.account_id=?1 AND b.generation=?2 AND b.molly_endpoint IS NOT NULL
+             AND c.forbidden=0 AND c.device_id=b.device_id AND c.password=b.password AND c.endpoint=?3",
+            params![account,generation,BRIDGE_ENDPOINT], |r|r.get(0)).optional()?;
+        let Some(endpoint) = endpoint else {
+            return Ok(false);
+        };
+        let url = url::Url::parse(&endpoint).map_err(|_| StoreError::InvalidEnrollment)?;
+        let accepted = crate::utils::post_allowed::post_molly_wake(url)
+            .await
+            .is_ok_and(|response| response.status().is_success());
+        tx.commit()?;
+        Ok(accepted)
     }
 }

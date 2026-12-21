@@ -18,6 +18,7 @@ enum Mode {
     EncryptedV3,
     EncryptedV4,
     LegacyUnkeyed,
+    MollyPrimary,
 }
 
 #[derive(Serialize)]
@@ -39,6 +40,12 @@ pub(crate) struct RegistrationStatus {
     receiver_state: Option<AccountState>,
     #[serde(skip)]
     pub(crate) state: Option<AccountState>,
+}
+
+impl RegistrationStatus {
+    pub(crate) fn is_molly_primary(&self) -> bool {
+        self.mode == Mode::MollyPrimary
+    }
 }
 
 pub(crate) fn read(path: &Path, account: Option<&str>) -> Result<Vec<RegistrationStatus>> {
@@ -111,6 +118,19 @@ pub(crate) fn read(path: &Path, account: Option<&str>) -> Result<Vec<Registratio
     let mut statuses = Vec::new();
     while let Some(row) = rows.next()? {
         statuses.push(registration(row, version)?);
+    }
+    if version >= 8 {
+        let mut bridges = snapshot.prepare(
+            "SELECT c.uuid,c.device_id,b.molly_endpoint,c.forbidden,NULL
+             FROM receiver_bridges b JOIN connections c ON c.uuid=b.account_id
+             WHERE b.molly_endpoint IS NOT NULL AND (?1 IS NULL OR c.uuid=?1)",
+        )?;
+        let mut rows = bridges.query([account])?;
+        while let Some(row) = rows.next()? {
+            let mut status = registration(row, version)?;
+            status.mode = Mode::MollyPrimary;
+            statuses.push(status);
+        }
     }
     if version >= 7 {
         let mut receivers = snapshot.prepare(

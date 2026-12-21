@@ -101,6 +101,17 @@ pub async fn post_legacy_wake(url: Url) -> Result<reqwest::Response> {
     if !config::legacy_wake_enabled() {
         return Err(eyre!(Error::LegacyDisabled));
     }
+    post_generic_wake(url).await
+}
+
+pub(crate) async fn post_molly_wake(url: Url) -> Result<reqwest::Response> {
+    if !config::molly_primary() {
+        return Err(eyre!(Error::LegacyDisabled));
+    }
+    post_generic_wake(url).await
+}
+
+async fn post_generic_wake(url: Url) -> Result<reqwest::Response> {
     post_configured(url, Payload::LegacyWake, 300, || Ok(true))
         .await?
         .ok_or_else(|| eyre!(Error::TransportFailed))

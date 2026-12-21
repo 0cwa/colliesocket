@@ -4,6 +4,12 @@ use serde_json::json;
 
 #[derive(Subcommand)]
 pub enum ConnectionCommand {
+    /// Import Molly's air-gapped connection add line from private stdin.
+    ImportMolly {
+        /// Replace an existing Molly bridge and invalidate all its receivers.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Add a legacy wake-only connection when explicitly enabled.
     Add {
         account_id: String,
@@ -25,6 +31,7 @@ pub enum ConnectionCommand {
 
 pub async fn connection(command: &ConnectionCommand) {
     let result = match command {
+        ConnectionCommand::ImportMolly { replace } => import_molly(*replace).await,
         ConnectionCommand::Add {
             account_id,
             device_id,
@@ -98,4 +105,42 @@ async fn ping(account: &str) -> Result<serde_json::Value, &'static str> {
         return Err("state_unavailable");
     }
     Ok(json!({"provider_accepted":true}))
+}
+
+async fn import_molly(replace: bool) -> Result<serde_json::Value, &'static str> {
+    if !config::molly_primary() {
+        return Err("molly_disabled");
+    }
+    let bytes = crate::enrollment::read_bounded_stdin(4096).map_err(|e| e.0)?;
+    let line = std::str::from_utf8(&bytes)
+        .map_err(|_| "invalid_enrollment")?
+        .trim_end_matches(['\r', '\n']);
+    let fields = line.split(' ').collect::<Vec<_>>();
+    let ["connection", "add", account, device, password, endpoint] = fields.as_slice() else {
+        return Err("invalid_enrollment");
+    };
+    let device = device.parse::<u32>().map_err(|_| "invalid_enrollment")?;
+    if !config::is_uuid_valid(account)
+        || !(2..=2_147_483_647).contains(&device)
+        || !(16..=256).contains(&password.len())
+        || !password.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("invalid_enrollment");
+    }
+    if !config::is_endpoint_valid(endpoint).await {
+        return Err("invalid_endpoint");
+    }
+    let co = db::Connection::new(
+        (*account).into(),
+        device,
+        (*password).into(),
+        (*endpoint).into(),
+    );
+    let generation = PushStore::open(config::get_db())
+        .and_then(|mut s| s.register_molly(&co, replace))
+        .map_err(|e| e.code())?;
+    let accepted = push::wake_molly(account, &generation)
+        .await
+        .unwrap_or(false);
+    Ok(json!({"registered":true,"mode":"molly_primary","provider_accepted":accepted}))
 }

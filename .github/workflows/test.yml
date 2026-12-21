@@ -123,6 +123,7 @@ jobs:
           test "$passed" -gt 0
           cargo +1.90.0 build --locked --features test-signal
           python3 tests/signal_e2e.py --binary target/debug/mollysocket --output "$RUNNER_TEMP/colliesocket-signal-e2e.json"
+          python3 tests/signal_e2e.py --binary target/debug/mollysocket --molly-primary
       - name: Clippy for the test-only Signal feature
         run: cargo +1.90.0 clippy --locked --all-targets --features test-signal --no-deps -- -D clippy::correctness -D clippy::suspicious
       - name: Release excludes overrides with all features and debug assertions

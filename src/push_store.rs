@@ -23,7 +23,7 @@ pub(crate) mod pairing;
 pub(crate) mod receivers;
 pub(crate) mod status;
 
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 pub const MAX_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 pub const MAX_IMPORT_SEQUENCE: u64 = i64::MAX as u64;
 pub const MAX_EVENT_BYTES: usize = 3072;
@@ -1466,6 +1466,7 @@ impl PushStore {
             "DELETE FROM push_receivers WHERE account_id=?1",
             [account_id],
         )?;
+        receivers::cancel_offers(&tx, account_id)?;
         let removed = tx.execute("DELETE FROM connections WHERE uuid=?1", [account_id])? > 0;
         tx.commit()?;
         Ok(removed)
@@ -2045,6 +2046,7 @@ PRAGMA user_version=2;
     if version < 7 {
         tx.execute_batch(receivers::SCHEMA)?;
     }
+    receivers::migrate_bridges(&tx, version)?;
     // Invalid historical schemas must roll back the whole migration, including
     // the generation table and schema marker, instead of partially advancing.
     verify_schema(&tx)?;
@@ -6226,6 +6228,118 @@ mod tests {
             .complete(&claim, DeliveryOutcome::Accepted, || NOW)
             .unwrap();
         assert_eq!(store.pending_count(None).unwrap(), 0);
+    }
+
+    #[test]
+    fn schema_seven_preserves_native_bridge_identity_and_pending_receiver_event() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let primary: crate::receiver_enrollment::ReceiverEnrollment = serde_json::from_str(
+            include_str!("../contracts/encrypted-push/v4/fixtures/bridge.json"),
+        )
+        .unwrap();
+        store.enroll_receiver(&primary, NOW).unwrap();
+        let claim = store.claim_due(NOW).unwrap().unwrap();
+        let account = &primary.account_id;
+        let before = receivers::bridge_generation(&store.db, account)
+            .unwrap()
+            .unwrap();
+        // Recreate the exact non-null primary constraint from schema seven.
+        store.db.execute_batch("CREATE TABLE old_bridges(
+            account_id TEXT PRIMARY KEY NOT NULL REFERENCES connections(uuid),
+            primary_receiver_id TEXT NOT NULL, device_id INTEGER NOT NULL,
+            password TEXT NOT NULL, generation TEXT NOT NULL,
+            FOREIGN KEY(account_id,primary_receiver_id) REFERENCES push_receivers(account_id,receiver_id) DEFERRABLE INITIALLY DEFERRED);
+            INSERT INTO old_bridges SELECT account_id,primary_receiver_id,device_id,password,generation FROM receiver_bridges;
+            DROP TRIGGER receiver_bridge_insert_guard;
+            DROP TRIGGER receiver_bridge_update_guard;
+            DROP TRIGGER receiver_bridge_delete_guard;
+            DROP TABLE receiver_bridges;
+            ALTER TABLE old_bridges RENAME TO receiver_bridges;
+            PRAGMA user_version=7;").unwrap();
+        store.db.execute_batch(receivers::GUARDS).unwrap();
+        drop(store);
+        let mut store = dir.store();
+        assert_eq!(
+            receivers::bridge_generation(&store.db, account).unwrap(),
+            Some(before)
+        );
+        assert!(store.claim_is_current(&claim, NOW).unwrap());
+        let co = crate::db::MollySocketDb::open(dir.path())
+            .unwrap()
+            .get(account)
+            .unwrap();
+        assert_eq!(
+            store.register_molly(&co, true),
+            Err(StoreError::SubscriptionMissing)
+        );
+        assert!(store.claim_is_current(&claim, NOW).unwrap());
+    }
+
+    #[test]
+    fn molly_and_encrypted_receiver_must_use_distinct_endpoints() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut receiver: crate::receiver_enrollment::ReceiverEnrollment = serde_json::from_str(
+            include_str!("../contracts/encrypted-push/v4/fixtures/receiver.json"),
+        )
+        .unwrap();
+        let co = crate::db::Connection::new(
+            receiver.account_id.clone(),
+            receiver.device_id,
+            "synthetic-password".into(),
+            "https://example.invalid:443/molly".into(),
+        );
+        store.register_molly(&co, false).unwrap();
+        let session = id(427);
+        let now = crate::push::now();
+        store
+            .create_pairing(&session, now, now + 300, "{}", &[9; 32], Some(&co.uuid))
+            .unwrap();
+        receiver.subscription.endpoint = "https://example.invalid/molly".into();
+        assert_eq!(
+            store.enroll_receiver_pairing(&session, &receiver, Ok),
+            Err(StoreError::InvalidEnrollment)
+        );
+        receiver.subscription.endpoint = "https://example.invalid/collie".into();
+        store
+            .enroll_receiver_pairing(&session, &receiver, Ok)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn molly_relink_fences_stale_socket_and_rejected_credentials() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let db = crate::db::MollySocketDb::open(dir.path()).unwrap();
+        let mut co = crate::db::Connection::new(
+            ACCOUNT.into(),
+            2,
+            "synthetic-password".into(),
+            "https://example.invalid/molly".into(),
+        );
+        let old = store.register_molly(&co, false).unwrap();
+        let socket = db.get(ACCOUNT).unwrap();
+        assert_eq!(db.add_legacy(&co), Err(StoreError::EncryptionRequired));
+        let current = store.register_molly(&co, true).unwrap();
+        assert_ne!(old, current);
+        assert!(!store.wake_molly(ACCOUNT, &old).await.unwrap());
+        assert!(!db.forbid_if_current(&socket, Some(&old)).unwrap());
+        assert!(db.forbid_if_current(&socket, Some(&current)).unwrap());
+        assert_eq!(
+            store.register_molly(&co, true),
+            Err(StoreError::InvalidEnrollment)
+        );
+        assert!(!store.wake_molly(ACCOUNT, &current).await.unwrap());
+        co.password = "synthetic-rotated-password".into();
+        let rotated = store.register_molly(&co, true).unwrap();
+        assert_ne!(rotated, current);
+        assert!(store
+            .private_generation_for_connection(&socket)
+            .unwrap()
+            .is_none());
+        assert!(store.remove(ACCOUNT).unwrap());
+        assert!(!store.wake_molly(ACCOUNT, &rotated).await.unwrap());
     }
 
     #[test]
