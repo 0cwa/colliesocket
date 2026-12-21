@@ -85,6 +85,13 @@ pub enum RecoveryCommand {
         #[arg(long)]
         once: bool,
     },
+    /// Inspect read-only observed recovery grant status and reachability for one target.
+    GrantStatus {
+        #[arg(long)]
+        account_id: String,
+        #[arg(long)]
+        receiver_id: String,
+    },
     /// Inspect local relay delivery status for a command_id.
     Status {
         #[arg(long)]
@@ -203,6 +210,14 @@ pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
             }
             crate::recovery::drain_recovery_once().await
         }
+        RecoveryCommand::GrantStatus {
+            account_id,
+            receiver_id,
+        } => crate::recovery::query_grant_status(
+            std::path::Path::new(crate::config::get_db()),
+            account_id,
+            receiver_id,
+        ),
         RecoveryCommand::Status { command_id } => {
             crate::recovery::query_status(std::path::Path::new(crate::config::get_db()), command_id)
         }

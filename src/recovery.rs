@@ -1654,6 +1654,88 @@ fn finish_recovery_claim(
     Ok(())
 }
 
+/// Read-only observed recovery grant status for a specific `(account_id, receiver_id)`.
+/// Returns `observed_reachability` (`armed` / `unreachable` / `unsupported`) strictly
+/// for this grant's current revision so a check on phone A can never arm phone B.
+pub fn query_grant_status(
+    db_path: &Path,
+    account_id: &str,
+    receiver_id: &str,
+) -> Result<Value, &'static str> {
+    if parse_uuidv4(account_id).is_err() || parse_uuidv4(receiver_id).is_err() {
+        return Err("invalid_target");
+    }
+    let store = open_store(db_path)?;
+    let conn = store.connection();
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, String, i64, i64, i64, i64, String, String, i64, i64)> = conn
+        .query_row(
+            "SELECT product, installation_id, enrollment_generation, grant_revision,
+                    erase_allowed, erase_after_unlink_consented, link_state, scope,
+                    revoked, confirmed_at
+             FROM recovery_grants
+             WHERE account_id = ?1 AND receiver_id = ?2",
+            params![account_id, receiver_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    let Some((
+        product,
+        installation_id,
+        enrollment_generation,
+        grant_revision,
+        erase_allowed,
+        erase_after_unlink_consented,
+        link_state,
+        scope,
+        revoked,
+        confirmed_at,
+    )) = row
+    else {
+        return Ok(json!({
+            "account_id": account_id,
+            "receiver_id": receiver_id,
+            "enrolled": false,
+            "reachability": "unsupported",
+        }));
+    };
+    let reachability = if revoked == 1 {
+        "unsupported".to_owned()
+    } else {
+        observed_reachability(conn, account_id, receiver_id, grant_revision)?
+    };
+    Ok(json!({
+        "account_id": account_id,
+        "receiver_id": receiver_id,
+        "enrolled": revoked == 0,
+        "revoked": revoked == 1,
+        "product": product,
+        "installation_id": installation_id,
+        "enrollment_generation": enrollment_generation,
+        "grant_revision": grant_revision,
+        "erase_allowed": erase_allowed == 1,
+        "erase_after_unlink_consented": erase_after_unlink_consented == 1,
+        "link_state": link_state,
+        "scope": scope,
+        "confirmed_at": confirmed_at,
+        "reachability": reachability,
+    }))
+}
+
 pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static str> {
     if parse_uuidv4(command_id).is_err() {
         return Err("invalid_command_id");
@@ -3701,6 +3783,81 @@ mod tests {
         let fresh_claim = claim_recovery_by_id(&db, &cmd_id, t0 + 2).unwrap().unwrap();
         assert_eq!(fresh_claim.receiver_generation, "gen-2");
         assert_eq!(fresh_claim.subscription_epoch, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grant_status_is_per_target_so_phone_a_never_arms_phone_b() {
+        let (dir, db) = make_test_db("two_tgt");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv_a = format_uuidv4(&random_uuidv4());
+        let recv_b = format_uuidv4(&random_uuidv4());
+        let inst_a = format_uuidv4(&random_uuidv4());
+        let inst_b = format_uuidv4(&random_uuidv4());
+        let (_ctrl_seed, ctrl_pk) = generate_keypair();
+        let (dev_seed_a, dev_pk_a) = generate_keypair();
+        let (_dev_seed_b, dev_pk_b) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv_a, "gen-1", 1);
+        seed_active_v4_route(&db, &acct, &recv_b, "gen-1", 1);
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv_a,
+            "collieim-android-trailblazer",
+            &inst_a,
+            1,
+            &b64url_encode(&ctrl_pk),
+            &b64url_encode(&dev_pk_a),
+            true,
+            true,
+            "unreachable",
+            t0,
+        )
+        .unwrap();
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv_b,
+            "collieim-android-trailblazer",
+            &inst_b,
+            1,
+            &b64url_encode(&ctrl_pk),
+            &b64url_encode(&dev_pk_b),
+            true,
+            true,
+            "unreachable",
+            t0,
+        )
+        .unwrap();
+
+        // Phone A completes an authenticated check-pending round trip.
+        let nonce = random_uuidv4();
+        let check_msg = encode_check_transcript(
+            &parse_uuidv4(&acct).unwrap(),
+            &parse_uuidv4(&recv_a).unwrap(),
+            &parse_uuidv4(&inst_a).unwrap(),
+            1,
+            &nonce,
+        );
+        let sig_a = colliesocket_recovery::sign_bytes(&dev_seed_a, &check_msg).unwrap();
+        device_check_pending(
+            CheckSource::DeviceListener,
+            &db,
+            &acct,
+            &recv_a,
+            &inst_a,
+            1,
+            &b64url_encode(&nonce),
+            &b64url_encode(&sig_a),
+        )
+        .unwrap();
+
+        let status_a = query_grant_status(&db, &acct, &recv_a).unwrap();
+        let status_b = query_grant_status(&db, &acct, &recv_b).unwrap();
+        assert_eq!(status_a["reachability"], "armed");
+        assert_eq!(status_b["reachability"], "unreachable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
