@@ -66,7 +66,8 @@ Verification must use strict RFC 8032 Ed25519 verification against the enrolled 
 - Ordinary wake/test/status events keep their existing 5-minute (`300` s) TTL unchanged.
 - `remote-control/v1` has its own bounded offline delivery window of at most **24 hours** (`86400` s).
 - The signed `expires_at` must be shown explicitly to the owner before confirmation and must never be extended by relays or retries.
-- Relays must persist bounded pending delivery state (including the exact pre-authorized signed envelope, `attempts`, `next_attempt_at`, and lease token) so interrupted requests and transient push outages can retry the **same signed intent** within its original deadline.
+- Relays persist bounded pending delivery state (including the exact pre-authorized signed envelope, `attempts`, `next_attempt_at`, and lease token) so interrupted requests and transient push outages can make best-effort bounded retries of the **same signed intent** within its original deadline. Delivery is never guaranteed.
+- Terminal envelopes are cleared immediately, and terminal status metadata is pruned after a bounded retention period (30 days in the default relay implementation).
 - On every dispatch attempt, recheck target routing (single confirmed active `encrypted_v4` receiver, unchanged generation/epoch, `connections.forbidden == 0`) and expiry (`now < expires_at`). Expire stale queued rows cleanly and clear stored envelopes once terminal.
 - Reject commands if:
   - `issued_at > now + 60` (future skew tolerance: 60 seconds),
@@ -88,7 +89,7 @@ The released owner flow (trusted local desktop controller) requires:
 - Fresh local authentication before signing.
 - An explicit preview showing exact target (product, installation, generation), action (`lock` or `erase`), and signed deadline (`expires_at`) before confirmation. For `erase`, a separate destructive confirmation naming the phone is mandatory.
 
-Low-level raw signing CLI subcommands (`recovery sign`) are strictly for offline tooling and synthetic testing — they must never be used to bypass the trusted controller's receipt verification, key custody, fresh auth, or preview checks.
+The shipped `mollysocket` binary is relay-only (`recovery relay`, `recovery drain --once`, `recovery status`) and does not include any keygen or raw signing command. Owner signing belongs exclusively in the trusted local controller library/client.
 
 ## Delivery States
 

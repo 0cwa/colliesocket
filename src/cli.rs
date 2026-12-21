@@ -54,7 +54,7 @@ enum Command {
         #[command(subcommand)]
         command: push::PushCommand,
     },
-    /// Owner-authorized remote-control/v1 keygen, signing, relay-only dispatch, and status.
+    /// Relay-only remote-control/v1 dispatch and status.
     Recovery {
         #[command(subcommand)]
         command: recovery::RecoveryCommand,

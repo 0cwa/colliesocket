@@ -22,11 +22,18 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
-/// Bounded retry cap designed to span the full offline delivery window (up to
-/// 24 hours) without exhausting prematurely before 5 minutes.
-pub const MAX_RECOVERY_ATTEMPTS: u32 = 16;
+/// Bounded best-effort retry cap aligned to cover up to the full 24-hour
+/// offline window (86,400s). Cumulative delay:
+///   15 + 30 + 60 + 120 + 240 + 480 + 900 + 1800 = 3,645s (attempts 1..=8)
+///   + 23 * 3,600s = 82,800s (attempts 9..=31)
+///   = 86,445s (> 24 hours).
+/// Delivery is best-effort only and never guaranteed.
+pub const MAX_RECOVERY_ATTEMPTS: u32 = 32;
 pub const RECOVERY_LEASE_SECONDS: i64 = 30;
 pub const MAX_RECOVERY_BACKOFF_SECONDS: i64 = 3600;
+/// Terminal metadata retention bound (30 days); envelopes are cleared immediately
+/// on terminal transition.
+pub const TERMINAL_RETENTION_SECONDS: i64 = 30 * 86_400;
 
 /// Exponential backoff schedule (in seconds):
 /// 15, 30, 60, 120, 240, 480, 900, 1800, 3600, ...
@@ -56,7 +63,7 @@ CREATE TABLE IF NOT EXISTS recovery_commands(
     envelope_json TEXT,
     issued_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 16),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 32),
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     lease_until INTEGER,
     lease_token TEXT,
@@ -198,6 +205,12 @@ pub fn expire_stale_recovery(db_path: &Path, current_time: i64) -> Result<usize,
             params![current_time, MAX_RECOVERY_ATTEMPTS],
         )
         .map_err(|_| "db_unavailable")?;
+    let prune_before = current_time.saturating_sub(TERMINAL_RETENTION_SECONDS);
+    let _ = conn.execute(
+        "DELETE FROM recovery_commands
+         WHERE state != 'queued' AND updated_at <= ?1",
+        params![prune_before],
+    );
     Ok(expired + stranded)
 }
 
@@ -980,6 +993,86 @@ mod tests {
         assert_eq!(state, "failed");
         assert!(env.is_none());
         assert!(lease.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_day_command_retries_into_last_hour_with_unchanged_deadline() {
+        let (dir, db) = make_test_db("full24h");
+        let (seed, _pk) = generate_keypair();
+        let t0 = 1_766_300_000;
+        let expires = t0 + MAX_LIFETIME_SECONDS;
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let cmd = Command::new(
+            Action::Lock,
+            "collieim-android-trailblazer".to_owned(),
+            random_uuidv4(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0,
+            expires,
+        )
+        .unwrap();
+        let payload =
+            String::from_utf8(encode_payload(&sign_command(&seed, &cmd).unwrap()).unwrap())
+                .unwrap();
+        insert_queued_row(&db, &cmd_id, &payload, t0, expires);
+
+        let mut clock = t0;
+        let last_hour_start = expires - 3600;
+        let mut recovered_in_last_hour = false;
+
+        for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+            let claim = claim_due_recovery(&db, clock)
+                .unwrap()
+                .expect("command must remain claimable throughout 24h window");
+            assert_eq!(claim.attempts, attempt);
+            assert_eq!(claim.expires_at, expires, "deadline must never be extended");
+            if clock >= last_hour_start && clock < expires {
+                recovered_in_last_hour = true;
+                finish_recovery_claim(
+                    &db,
+                    &claim,
+                    "accepted_by_provider",
+                    Some(200),
+                    true,
+                    None,
+                    clock,
+                )
+                .unwrap();
+                break;
+            }
+            let next_at = clock + retry_backoff_seconds(claim.attempts);
+            assert!(next_at < expires, "next retry must stay inside 24h window");
+            finish_recovery_claim(
+                &db,
+                &claim,
+                "queued",
+                Some(503),
+                false,
+                Some(next_at),
+                clock,
+            )
+            .unwrap();
+            clock = next_at;
+        }
+        assert!(
+            recovered_in_last_hour,
+            "retry budget must reach the final hour of a 24h command (stopped at +{}s)",
+            clock - t0
+        );
+
+        let conn = Connection::open(&db).unwrap();
+        let (state, env, exp): (String, Option<String>, i64) = conn
+            .query_row(
+                "SELECT state, envelope_json, expires_at FROM recovery_commands WHERE command_id = ?1",
+                params![cmd_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "accepted_by_provider");
+        assert!(env.is_none());
+        assert_eq!(exp, expires);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
