@@ -1,41 +1,54 @@
 # CollieSocket
 
-CollieSocket is a downstream of [MollySocket](https://github.com/mollyim/mollysocket).
-It preserves upstream history, attribution, the `mollysocket` executable and
-`MOLLY_` configuration compatibility.
+CollieSocket is a downstream fork of [MollySocket](https://github.com/mollyim/mollysocket) for Signal notifications on Collie IM. It also supports Molly as the primary device with opt-in linked Collie receivers. It preserves upstream history, attribution, the `mollysocket` executable and `MOLLY_` configuration compatibility.
 
-Use the [server operator guide](docs/encrypted-push-server-v1.md) for private
-enrollment, migration and rollback, and the [image guide](docs/IMAGE.md) for the
-pinned build and CI interface. The root [`docker-compose.yml`](docker-compose.yml)
-uses the upstream MollySocket image; it does not install CollieSocket. Encrypted
-enrollments use protected private
-imports, loopback readiness and no plaintext fallback. Legacy wake mode is
-disabled by default. The upstream setup instructions below do not configure
-private encrypted enrollment.
+## Run, build and test
 
-The versioned interfaces and synthetic fixtures are maintained under
-[contracts/encrypted-push](contracts/encrypted-push): [v1](contracts/encrypted-push/v1/README.md),
-[v2](contracts/encrypted-push/v2/README.md) and [v3](contracts/encrypted-push/v3/README.md).
-Consumers pin the applicable contract at an exact commit. Database migration
-does not upgrade an enrollment's negotiated protocol version.
+For self-hosting, use [Collie Pack](https://github.com/0cwa/collie-pack), which runs CollieSocket as an independent sidecar. For direct operation, see the [server operator guide](docs/encrypted-push-server-v1.md) for private enrollment, migration and rollback and the [v2 operator guide](docs/encrypted-push-v2.md) for endpoint updates and recovery. Encrypted enrollments use protected private imports or local pairing, loopback readiness and no plaintext fallback. Legacy wake mode is disabled by default.
 
-## Endpoint updates over Signal
+The source pins Rust 1.90.0 in `rust-toolchain.toml`. Build and test locally with:
 
-Keyed v2 and v3 enrollments let a compatible phone update its endpoint and
-push encryption keys through Signal without a public enrollment port. Use the
-[v2 operator guide](docs/encrypted-push-v2.md) for confirmation and recovery, and
-the [v3 contract](contracts/encrypted-push/v3/README.md) for ordered private imports
-and their acknowledgment. Password, control-key and account changes still
-require private import.
+```sh
+cargo build --locked --release
+cargo test --locked
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --no-deps -- -D clippy::correctness -D clippy::suspicious
+```
+
+The [image guide](docs/IMAGE.md) explains how to build and smoke-test a local candidate using [Containerfile.colliesocket](Containerfile.colliesocket). Prebuilt `0cwa` GHCR images are not published yet. The root [docker-compose.yml](docker-compose.yml) uses the upstream MollySocket image; it is not the CollieSocket stack.
+
+## Contracts and validation
+
+Versioned interfaces and fixtures cover encrypted push [v1](contracts/encrypted-push/v1/README.md), [v2](contracts/encrypted-push/v2/README.md), [v3](contracts/encrypted-push/v3/README.md) and [v4](contracts/encrypted-push/v4/README.md), [pairing v1](contracts/pairing/v1/README.md), and [Molly primary v1](contracts/molly-primary/v1/README.md). Consumers pin the applicable contract at an exact commit. Database migration does not upgrade an enrollment's negotiated protocol version.
+
+Encrypted push v1–v4 and Signal-native pairing have implementation and test coverage. CI checks locked Rust builds, synthetic Signal delivery and local image builds with isolated packaging smoke tests. These checks do not establish live phone delivery or end-to-end acceptance; Molly primary and linked receiver operation also require live acceptance. Provider acceptance does not prove device delivery. Consult each contract for its scope and limitations.
+
+Keyed v2 and v3 enrollments let a compatible phone update its endpoint and push encryption keys through Signal without a public enrollment port. Password, control-key and account changes still require private import.
 
 ## Repository boundaries
 
-CollieSocket owns the Signal-facing sender, encryption, enrollment, outbox,
-versioned contracts, server tests and build recipe. Companion applications and
-deployment integration belong to [Collie Pack](https://github.com/0cwa/collie-pack).
-The library's [`run_cli()`](src/lib.rs) entry point remains CLI-only; it is not a
-restartable API for embedding in a GUI. Historical handoff and evidence records
-remain under `handoff/`, `evidence/` and `provenance/`.
+CollieSocket owns the Signal-facing sender, encryption, enrollment, outbox, versioned contracts, server tests and build recipe. Companion applications and deployment integration belong to [Collie Pack](https://github.com/0cwa/collie-pack). The library's [`run_cli()`](src/lib.rs) entry point remains CLI-only; it is not a restartable API for embedding in a GUI. Historical handoff and evidence records remain under `handoff/`, `evidence/` and `provenance/`.
+
+## Collie projects
+
+- [Collie IM Android](https://github.com/0cwa/collieim-android) ([collie.im](https://collie.im), [F-Droid repository](https://repo.collie.im/))
+- [Collie Desktop](https://github.com/0cwa/Collie-Desktop)
+- [Collie Pack](https://github.com/0cwa/collie-pack)
+- [Collie Whistle](https://github.com/0cwa/collie-whistle)
+- [Collie Barkup](https://github.com/0cwa/collie-barkup)
+- [Collie Howl](https://github.com/0cwa/collie-howl)
+- [Collieglot](https://github.com/0cwa/Collieglot)
+- [Collie release engineering](https://github.com/0cwa/collie-release-engineering)
+
+## Community and contributing
+
+Join [Matrix](https://matrix.to/#/#collieim:worldethicaldataforum.org) or ask questions in [Discussions](https://github.com/0cwa/collieim-android/discussions). Report issues and contribute pull requests on [GitHub](https://github.com/0cwa/colliesocket/issues); run the test, formatting and clippy commands above locally. Report security vulnerabilities through [private advisories](https://github.com/0cwa/colliesocket/security/advisories/new).
+
+CollieSocket is a CLI and daemon and has no Weblate project. Help translate Collie IM Android on [Hosted Weblate](https://hosted.weblate.org/engage/collie-im/):
+
+[![Translation status](https://hosted.weblate.org/widget/collie-im/svg-badge.svg)](https://hosted.weblate.org/engage/collie-im/?utm_source=widget)
+
+Support the project on [Liberapay](https://liberapay.com/Collie/) or [GitHub Sponsors](https://github.com/sponsors/0cwa). CollieSocket is licensed under [AGPL-3.0-or-later](LICENSE.txt).
 
 ## Upstream MollySocket documentation
 
