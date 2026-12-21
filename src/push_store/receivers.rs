@@ -650,8 +650,10 @@ impl PushStore {
                 .clone_from(&update.subscription.endpoint);
             subscription.p256dh.clone_from(&update.subscription.p256dh);
             subscription.auth.clone_from(&update.subscription.auth);
+            let previous_epoch = subscription.subscription_epoch;
             subscription.subscription_epoch = update.subscription_epoch;
             subscription.validate()?;
+            let previous_generation = generation;
             generation = token()?;
             tx.execute(
                 "UPDATE push_receivers SET subscription_json=?3,subscription_epoch=?4,state='active',
@@ -663,6 +665,7 @@ impl PushStore {
                 &tx,
                 &co.uuid,
                 receiver,
+                (&previous_generation, previous_epoch as i64),
                 &generation,
                 subscription.subscription_epoch as i64,
             )

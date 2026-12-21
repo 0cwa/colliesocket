@@ -762,6 +762,7 @@ pub(crate) fn refresh_grant_binding_in_tx(
     tx: &rusqlite::Transaction<'_>,
     account_id: &str,
     receiver_id: &str,
+    previous: (&str, i64),
     new_generation: &str,
     new_epoch: i64,
 ) -> Result<(), &'static str> {
@@ -782,8 +783,16 @@ pub(crate) fn refresh_grant_binding_in_tx(
          WHERE account_id = ?1
            AND receiver_id = ?2
            AND link_state = 'linked'
-           AND revoked = 0",
-        params![account_id, receiver_id, new_generation, new_epoch],
+           AND revoked = 0
+           AND receiver_generation = ?5 AND subscription_epoch = ?6",
+        params![
+            account_id,
+            receiver_id,
+            new_generation,
+            new_epoch,
+            previous.0,
+            previous.1
+        ],
     )
     .map_err(|_| "db_unavailable")?;
     Ok(())
@@ -3016,29 +3025,36 @@ mod tests {
         )
         .unwrap();
 
-        // Simulate reimport rotating generation/epoch WITHOUT authenticated refresh.
+        let refresh = |previous, next, epoch| {
+            seed_active_v4_route(&db, &acct, &recv, next, epoch);
+            let mut store = open_store(&db).unwrap();
+            let tx = store.connection_mut().transaction().unwrap();
+            refresh_grant_binding_in_tx(&tx, &acct, &recv, previous, next, epoch).unwrap();
+            tx.commit().unwrap();
+        };
+        refresh(("gen-1", 1), "gen-2", 2);
+        let target = lookup_active_v4_receiver(&db, &acct, &recv).unwrap();
+        assert_eq!(target.generation, "gen-2");
+        assert_eq!(target.subscription_epoch, 2);
+
+        // A replacement can authenticate its own refresh, but cannot move the old grant.
         seed_active_v4_route(&db, &acct, &recv, "gen-reimport", 2);
         assert_eq!(
             lookup_active_v4_receiver(&db, &acct, &recv).unwrap_err(),
             "receiver_generation_mismatch"
         );
-
-        // Authenticated refresh atomically updates the binding for the linked grant.
-        let mut store = open_store(&db).unwrap();
-        let tx = store.connection_mut().transaction().unwrap();
-        refresh_grant_binding_in_tx(&tx, &acct, &recv, "gen-reimport", 2).unwrap();
-        tx.commit().unwrap();
-        drop(store);
-        let target = lookup_active_v4_receiver(&db, &acct, &recv).unwrap();
-        assert_eq!(target.generation, "gen-reimport");
-        assert_eq!(target.subscription_epoch, 2);
+        refresh(("gen-reimport", 2), "gen-next", 3);
+        assert_eq!(
+            lookup_active_v4_receiver(&db, &acct, &recv).unwrap_err(),
+            "receiver_generation_mismatch"
+        );
 
         // Unlinked grant never forwards to a replacement active route.
         unlink_recovery_grant(&db, &acct, &recv, t0 + 1).unwrap();
         seed_active_v4_route(&db, &acct, &recv, "gen-replacement", 3);
         let unlinked_target = lookup_active_v4_receiver(&db, &acct, &recv).unwrap();
         assert!(unlinked_target.subscription.is_none());
-        assert_eq!(unlinked_target.generation, "gen-reimport");
+        assert_eq!(unlinked_target.generation, "gen-2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
