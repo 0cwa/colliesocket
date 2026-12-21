@@ -61,10 +61,17 @@ CREATE TABLE IF NOT EXISTS recovery_grants(
     erase_after_unlink_consented INTEGER NOT NULL DEFAULT 0 CHECK(erase_after_unlink_consented IN (0, 1)),
     link_state TEXT NOT NULL DEFAULT 'linked' CHECK(link_state IN ('linked', 'unlinked')),
     scope TEXT NOT NULL DEFAULT 'lock_and_erase' CHECK(scope IN ('lock_and_erase', 'erase_only')),
-    reachability TEXT NOT NULL DEFAULT 'armed' CHECK(reachability IN ('armed', 'unreachable', 'unsupported')),
+    reachability TEXT NOT NULL DEFAULT 'unreachable' CHECK(reachability IN ('armed', 'unreachable', 'unsupported')),
     revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0, 1)),
     confirmed_at INTEGER NOT NULL,
     PRIMARY KEY(account_id, receiver_id)
+);
+CREATE TABLE IF NOT EXISTS recovery_phone_checks(
+    account_id TEXT NOT NULL,
+    receiver_id TEXT NOT NULL,
+    grant_revision INTEGER NOT NULL,
+    PRIMARY KEY(account_id, receiver_id),
+    FOREIGN KEY(account_id,receiver_id) REFERENCES recovery_grants(account_id,receiver_id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS recovery_commands(
     command_id TEXT PRIMARY KEY NOT NULL,
@@ -346,11 +353,7 @@ pub fn confirm_recovery_grant(
         None => (1, false),
     };
 
-    let scope = if erase_allowed {
-        "lock_and_erase"
-    } else {
-        "lock_and_erase"
-    };
+    let scope = "lock_and_erase";
 
     tx.execute(
         "INSERT INTO recovery_grants (
@@ -514,6 +517,13 @@ pub fn confirm_recovery_receipt_json(
         confirmed_at,
     )?;
 
+    let store = open_store(db_path)?;
+    let reachability = observed_reachability(
+        store.connection(),
+        account_id,
+        receiver_id,
+        grant_revision as i64,
+    )?;
     Ok(json!({
         "protocol": "remote-control/v1",
         "account_id": account_id,
@@ -618,13 +628,20 @@ pub fn revoke_recovery_grant(
     }))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CheckSource {
+    DeviceListener,
+    LocalCli,
+}
+
 /// Independent authenticated device reconnect check. Works EVEN AFTER the
 /// messaging route (`push_receivers` / `connections`) has been completely
 /// removed and even after a push provider `2xx` already happened (so durable
 /// `until_reconnect` erase intents remain fetchable). Never restores any
 /// messaging credentials or ordinary notifications.
 #[allow(clippy::too_many_arguments)]
-pub fn device_check_pending(
+pub(crate) fn device_check_pending(
+    source: CheckSource,
     db_path: &Path,
     account_id: &str,
     receiver_id: &str,
@@ -666,29 +683,21 @@ pub fn device_check_pending(
         encode_check_transcript(&acct_b, &recv_b, &inst_b, enrollment_generation, &nonce);
     verify_bytes(&dev_pk, &check_transcript, &sig).map_err(|_| "invalid_device_signature")?;
 
-    // Actual authenticated round trip from the enrolled phone promotes reachability to 'armed',
-    // conditioned strictly on matching device key, installation, generation, and grant_revision.
-    conn.execute(
-        "UPDATE recovery_grants
-         SET reachability = 'armed'
-         WHERE account_id = ?1
-           AND receiver_id = ?2
-           AND device_public_key = ?3
-           AND installation_id = ?4
-           AND enrollment_generation = ?5
-           AND grant_revision = ?6
-           AND revoked = 0
-           AND reachability != 'armed'",
-        params![
-            account_id,
-            receiver_id,
-            dev_pk_b64,
-            installation_id,
-            enrollment_generation as i64,
-            grant_rev
-        ],
-    )
-    .map_err(|_| "db_unavailable")?;
+    // The signed receipt is immutable for this generation. A local CLI check
+    // cannot demonstrate that the device listener is reachable.
+    if source == CheckSource::DeviceListener {
+        conn.execute(
+            "INSERT INTO recovery_phone_checks(account_id,receiver_id,grant_revision)
+             SELECT account_id,receiver_id,grant_revision FROM recovery_grants
+             WHERE account_id=?1 AND receiver_id=?2 AND grant_revision=?3
+               AND device_public_key=?4 AND installation_id=?5 AND enrollment_generation=?6
+               AND revoked=0 AND reachability!='unsupported'
+             ON CONFLICT(account_id,receiver_id) DO UPDATE SET grant_revision=excluded.grant_revision
+             WHERE recovery_phone_checks.grant_revision!=excluded.grant_revision",
+            params![account_id,receiver_id,grant_rev,dev_pk_b64,installation_id,stored_gen],
+        ).map_err(|_| "db_unavailable")?;
+    }
+    let reachability = observed_reachability(conn, account_id, receiver_id, grant_rev)?;
 
     let row: Option<(String, String, String)> = conn
         .query_row(
@@ -719,16 +728,37 @@ pub fn device_check_pending(
                 "action": action,
                 "delivery_mode": "until_reconnect",
                 "envelope": envelope,
-                "reachability": "armed",
+                "reachability": reachability,
                 "messaging_access_restored": false,
             }))
         }
         None => Ok(json!({
             "pending": false,
-            "reachability": "armed",
+            "reachability": reachability,
             "messaging_access_restored": false,
         })),
     }
+}
+
+fn observed_reachability(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    receiver_id: &str,
+    revision: i64,
+) -> Result<String, &'static str> {
+    conn.query_row(
+        "SELECT CASE WHEN g.reachability='unsupported' THEN 'unsupported'
+                     WHEN p.grant_revision IS NOT NULL THEN 'armed'
+                     ELSE 'unreachable' END
+         FROM recovery_grants g LEFT JOIN recovery_phone_checks p
+         USING(account_id,receiver_id,grant_revision)
+         WHERE g.account_id=?1 AND g.receiver_id=?2 AND g.grant_revision=?3 AND g.revoked=0",
+        params![account_id, receiver_id, revision],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|_| "db_unavailable")?
+    .ok_or("grant_revoked_or_superseded")
 }
 
 /// Updates `recovery_grants` binding atomically on **authenticated endpoint
@@ -1066,13 +1096,12 @@ pub fn lookup_active_v4_receiver(
         i64,
         String,
         String,
-        String,
         i64,
     )> = conn
         .query_row(
             "SELECT receiver_generation, subscription_epoch, grant_revision, product,
                     installation_id, enrollment_generation, controller_public_key,
-                    erase_allowed, erase_after_unlink_consented, link_state, scope, reachability,
+                    erase_allowed, erase_after_unlink_consented, link_state, scope,
                     revoked
              FROM recovery_grants
              WHERE account_id = ?1 AND receiver_id = ?2",
@@ -1091,7 +1120,6 @@ pub fn lookup_active_v4_receiver(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
-                    row.get(12)?,
                 ))
             },
         )
@@ -1126,7 +1154,6 @@ pub fn lookup_active_v4_receiver(
         erase_after_unlink_consented,
         link_state,
         scope,
-        reachability,
         revoked,
     )) = grant
     else {
@@ -1140,6 +1167,7 @@ pub fn lookup_active_v4_receiver(
         return Err("recovery_not_confirmed");
     }
 
+    let reachability = observed_reachability(conn, account_id, receiver_id, grant_revision as i64)?;
     let controller_public_key = parse_pk(&pk_b64)?;
     let (generation, subscription_epoch, subscription) = if link_state == "unlinked" {
         if scope == "erase_only" && erase_allowed == 1 && erase_after_unlink_consented == 1 {
@@ -2131,6 +2159,36 @@ mod tests {
         (dir, db)
     }
 
+    fn check_phone(
+        db: &Path,
+        acct: &str,
+        recv: &str,
+        install: &str,
+        seed: &[u8; 32],
+        source: CheckSource,
+    ) -> Value {
+        let nonce = random_uuidv4();
+        let msg = encode_check_transcript(
+            &parse_uuidv4(acct).unwrap(),
+            &parse_uuidv4(recv).unwrap(),
+            &parse_uuidv4(install).unwrap(),
+            1,
+            &nonce,
+        );
+        let sig = colliesocket_recovery::sign_bytes(seed, &msg).unwrap();
+        device_check_pending(
+            source,
+            db,
+            acct,
+            recv,
+            install,
+            1,
+            &b64url_encode(&nonce),
+            &b64url_encode(&sig),
+        )
+        .unwrap()
+    }
+
     fn seed_active_v4_route(
         db: &Path,
         account_id: &str,
@@ -2213,7 +2271,7 @@ mod tests {
         let install_erase = format_uuidv4(&random_uuidv4());
         let install_lock = format_uuidv4(&random_uuidv4());
         let (seed, pk) = generate_keypair();
-        let (_dev_seed, dev_pk) = generate_keypair();
+        let (dev_seed, dev_pk) = generate_keypair();
         let pk_b64 = b64url_encode(&pk);
         let dev_pk_b64 = b64url_encode(&dev_pk);
         let t0 = 1_766_300_000;
@@ -2254,6 +2312,14 @@ mod tests {
         )
         .unwrap();
 
+        check_phone(
+            &db,
+            &acct,
+            &recv_erase,
+            &install_erase,
+            &dev_seed,
+            CheckSource::DeviceListener,
+        );
         // Unlink both.
         let r1 = unlink_recovery_grant(&db, &acct, &recv_erase, t0).unwrap();
         assert_eq!(r1["outcome"], "downgraded_to_erase_only");
@@ -2593,6 +2659,14 @@ mod tests {
         confirm_recovery_receipt_json(&db, &sign_receipt(&sibling_recv, &sibling_install), t0)
             .unwrap();
 
+        check_phone(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            &dev_seed,
+            CheckSource::DeviceListener,
+        );
         // Owner sends until_reconnect erase while linked, then provider accepts (2xx)
         // but push delivery is lost before device receives it.
         let cmd_id = format_uuidv4(&random_uuidv4());
@@ -2646,6 +2720,7 @@ mod tests {
         );
         let check_sig = colliesocket_recovery::sign_bytes(&dev_seed, &check_msg).unwrap();
         let checked = device_check_pending(
+            CheckSource::DeviceListener,
             &db,
             &acct,
             &recv,
@@ -2669,6 +2744,7 @@ mod tests {
         );
         let sib_sig = colliesocket_recovery::sign_bytes(&dev_seed, &sib_msg).unwrap();
         let sib_checked = device_check_pending(
+            CheckSource::DeviceListener,
             &db,
             &acct,
             &sibling_recv,
@@ -2702,6 +2778,7 @@ mod tests {
         assert_eq!(acked["device_receipt_verified"], true);
 
         let rechecked = device_check_pending(
+            CheckSource::DeviceListener,
             &db,
             &acct,
             &recv,
@@ -2841,6 +2918,14 @@ mod tests {
         .unwrap();
         confirm_recovery_receipt_json(&db, &receipt_bytes, t0).unwrap();
 
+        check_phone(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            &dev_seed,
+            CheckSource::DeviceListener,
+        );
         // Order A: unlink AND delete messaging route FIRST (while offline).
         unlink_recovery_grant(&db, &acct, &recv, t0 + 1).unwrap();
         let store = open_store(&db).unwrap();
@@ -2881,6 +2966,7 @@ mod tests {
         );
         let check_sig = colliesocket_recovery::sign_bytes(&dev_seed, &check_msg).unwrap();
         let checked = device_check_pending(
+            CheckSource::DeviceListener,
             &db,
             &acct,
             &recv,
@@ -2984,6 +3070,14 @@ mod tests {
         .unwrap();
         confirm_recovery_receipt_json(&db, &rcpt, t0).unwrap();
 
+        check_phone(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            &dev_seed,
+            CheckSource::DeviceListener,
+        );
         let cmd_id = format_uuidv4(&random_uuidv4());
         let cmd = Command::new_with_mode(
             Action::Erase,
@@ -3240,7 +3334,7 @@ mod tests {
         let recv = format_uuidv4(&random_uuidv4());
         let install = format_uuidv4(&random_uuidv4());
         let (ctrl_seed, ctrl_pk) = generate_keypair();
-        let (_dev_seed, dev_pk) = generate_keypair();
+        let (dev_seed, dev_pk) = generate_keypair();
         let t0 = now();
 
         seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
@@ -3255,7 +3349,7 @@ mod tests {
             &b64url_encode(&dev_pk),
             true,
             true,
-            "unreachable",
+            "armed",
             t0,
         )
         .unwrap();
@@ -3275,6 +3369,29 @@ mod tests {
             enqueue_recovery_envelope(&db, &acct, &recv, &pay, t0).unwrap_err(),
             "reachability_not_armed"
         );
+        assert_eq!(
+            check_phone(
+                &db,
+                &acct,
+                &recv,
+                &install,
+                &dev_seed,
+                CheckSource::LocalCli
+            )["reachability"],
+            "unreachable"
+        );
+        assert_eq!(
+            check_phone(
+                &db,
+                &acct,
+                &recv,
+                &install,
+                &dev_seed,
+                CheckSource::DeviceListener
+            )["reachability"],
+            "armed"
+        );
+        enqueue_recovery_envelope(&db, &acct, &recv, &pay, t0).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3285,7 +3402,7 @@ mod tests {
         let recv = format_uuidv4(&random_uuidv4());
         let install = format_uuidv4(&random_uuidv4());
         let (ctrl_seed, ctrl_pk) = generate_keypair();
-        let (_dev_seed, dev_pk) = generate_keypair();
+        let (dev_seed, dev_pk) = generate_keypair();
         let t0 = now();
 
         seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
@@ -3305,6 +3422,14 @@ mod tests {
         )
         .unwrap();
 
+        check_phone(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            &dev_seed,
+            CheckSource::DeviceListener,
+        );
         let cmd_id = format_uuidv4(&random_uuidv4());
         let cmd = Command::new_with_mode(
             Action::Erase,
@@ -3374,6 +3499,14 @@ mod tests {
         )
         .unwrap();
 
+        check_phone(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            &dev_seed,
+            CheckSource::DeviceListener,
+        );
         let cmd_id = format_uuidv4(&random_uuidv4());
         let cmd = Command::new_with_mode(
             Action::Erase,
@@ -3448,43 +3581,52 @@ mod tests {
         let recv = format_uuidv4(&random_uuidv4());
         let install = format_uuidv4(&random_uuidv4());
         let (_ctrl_seed, ctrl_pk) = generate_keypair();
-        let (_dev_seed, dev_pk) = generate_keypair();
+        let (dev_seed, dev_pk) = generate_keypair();
         let t0 = now();
 
         seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
-        confirm_recovery_grant(
-            &db,
-            &acct,
-            &recv,
-            "collieim-android-trailblazer",
-            &install,
-            1,
-            &b64url_encode(&ctrl_pk),
-            &b64url_encode(&dev_pk),
-            true,
-            true,
-            "unreachable",
-            t0,
-        )
-        .unwrap();
-
-        assert_eq!(
+        let confirm = |generation, declared| {
             confirm_recovery_grant(
                 &db,
                 &acct,
                 &recv,
                 "collieim-android-trailblazer",
                 &install,
-                1,
+                generation,
                 &b64url_encode(&ctrl_pk),
                 &b64url_encode(&dev_pk),
                 true,
                 true,
-                "armed",
-                t0 + 1,
+                declared,
+                t0,
             )
-            .unwrap_err(),
+        };
+        let first = confirm(1, "unreachable").unwrap();
+        assert_eq!(
+            confirm(1, "armed").unwrap_err(),
             "grant_change_requires_new_generation"
+        );
+        check_phone(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            &dev_seed,
+            CheckSource::DeviceListener,
+        );
+        assert_eq!(confirm(1, "unreachable").unwrap(), first);
+        assert_eq!(
+            lookup_active_v4_receiver(&db, &acct, &recv)
+                .unwrap()
+                .reachability,
+            "armed"
+        );
+        assert!(confirm(2, "unreachable").unwrap() > first);
+        assert_eq!(
+            lookup_active_v4_receiver(&db, &acct, &recv)
+                .unwrap()
+                .reachability,
+            "unreachable"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3496,7 +3638,7 @@ mod tests {
         let recv = format_uuidv4(&random_uuidv4());
         let install = format_uuidv4(&random_uuidv4());
         let (ctrl_seed, ctrl_pk) = generate_keypair();
-        let (_dev_seed, dev_pk) = generate_keypair();
+        let (dev_seed, dev_pk) = generate_keypair();
         let t0 = now();
 
         seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
@@ -3516,6 +3658,14 @@ mod tests {
         )
         .unwrap();
 
+        check_phone(
+            &db,
+            &acct,
+            &recv,
+            &install,
+            &dev_seed,
+            CheckSource::DeviceListener,
+        );
         let cmd_id = format_uuidv4(&random_uuidv4());
         let cmd = Command::new_with_mode(
             Action::Erase,

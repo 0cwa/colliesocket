@@ -139,6 +139,7 @@ pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
             nonce,
             device_signature,
         } => crate::recovery::device_check_pending(
+            crate::recovery::CheckSource::LocalCli,
             std::path::Path::new(crate::config::get_db()),
             account_id,
             receiver_id,

@@ -57,6 +57,7 @@ fn check_pending(body: Json<CheckPendingBody>) -> (Status, Json<Value>) {
     }
     let db_path = Path::new(config::get_db());
     match recovery::device_check_pending(
+        crate::recovery::CheckSource::DeviceListener,
         db_path,
         &body.account_id,
         &body.receiver_id,

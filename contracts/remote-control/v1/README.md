@@ -72,8 +72,10 @@ The phone has its own signing key. The controller and relay receive only its pub
 
 The relay's optional `recovery_port` listens on loopback. A deployment must provide the enrolled phone with a reachable HTTPS origin for the two device POST requests. Keep administration private. A listening port or a response for an unknown grant cannot establish that the phone can reconnect.
 
+Import the signed receipt first. The relay reports `unreachable` until its device listener receives a valid signed check for that grant revision. A receipt that declares `armed` or a local CLI check alone cannot establish reachability. The relay stores the observation separately, so importing the same receipt preserves the result. A new grant revision requires a new check. A receipt that declares `unsupported` stays unsupported. A successful check establishes past contact only. The phone must receive the response before displaying a successful connection.
+
 - `/v1/recovery/check-pending` takes `account_id`, `receiver_id`, `installation_id`, `generation`, `nonce` and `device_signature`. A successful fetch leaves the intent pending. The phone must independently verify the owner signature, current grant, target, permissions and replay state before acting.
-- `/v1/recovery/ack` takes `command_id`, `installation_id`, `generation`, `outcome` and `device_signature`. The relay accepts `locked` for lock, `erased` for erase, and `rejected` or `failed` for either. An acknowledgment ends retrieval. Never acknowledge an erase as completed before clearing data.
+- `/v1/recovery/ack` takes `command_id`, `installation_id`, `generation`, `outcome` and `device_signature`. The relay accepts `locked` for lock, `erased` for erase, and `accepted`, `rejected` or `failed` for either. Use `accepted` only after durable local commitment. An acknowledgment ends retrieval. Never acknowledge an erase as completed before clearing data.
 
 Use canonical unpadded base64url for signatures, public keys and nonces. The receipt calls the generation field `enrollment_generation`. Both POST bodies call it `generation`.
 
