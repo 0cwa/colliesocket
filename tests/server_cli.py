@@ -255,8 +255,9 @@ class Harness:
             tables = connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
             ).fetchall()
+            # Recovery also uses WITHOUT ROWID tables. Compare all rows in a stable order.
             contents = [
-                (name, connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall())
+                (name, sorted(connection.execute(f'SELECT * FROM "{name}"'), key=repr))
                 for (name,) in tables
             ]
         return hashlib.sha256(repr(contents).encode()).hexdigest()
