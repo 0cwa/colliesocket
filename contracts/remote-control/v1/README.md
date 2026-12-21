@@ -70,6 +70,13 @@ The phone has its own signing key. The controller and relay receive only its pub
 | Check pending | `COLLIESOCKET-RC-CHEK` | account UUID, receiver UUID, installation UUID, enrollment generation, fresh 16-byte nonce |
 | Acknowledge | `COLLIESOCKET-RC-ACK` | command UUID, installation UUID, enrollment generation, outcome text |
 
+The local `recovery grant-status` command reports active messaging, pending
+command IDs and the last authenticated phone check separately. A local
+listener check uses `GET /local/recovery-ready` on loopback only. Never
+forward this route through the HTTPS proxy. When the listener is unavailable,
+new until-reconnect requests are refused. Existing requests remain available
+for status and cancellation. A failed push hint leaves the request queued.
+
 The relay's optional `recovery_port` listens on loopback. A deployment must provide the enrolled phone with a reachable HTTPS origin for the two device POST requests. Keep administration private. A listening port or a response for an unknown grant cannot establish that the phone can reconnect.
 
 Import the signed receipt first. The relay reports `unreachable` until its device listener receives a valid signed check for that grant revision. A receipt that declares `armed` or a local CLI check alone cannot establish reachability. The relay stores the observation separately, so importing the same receipt preserves the result. A new grant revision requires a new check. A receipt that declares `unsupported` stays unsupported. A successful check establishes past contact only. The phone must receive the response before displaying a successful connection.

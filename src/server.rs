@@ -33,7 +33,12 @@ pub async fn run() -> Result<(), &'static str> {
         _=sigterm=>Ok(()),
         result=ready::serve(ready_listener)=>result.map_err(|_|"state_unavailable"),
         result=web::launch()=>result,
-        result=web::launch_recovery()=>result,
+        _=async {
+            if let Err(reason) = web::launch_recovery().await {
+                log::error!("Optional recovery listener unavailable: {reason}");
+            }
+            std::future::pending::<()>().await
+        }=>unreachable!(),
         _=connections::run()=>Err("state_unavailable"),
         _=crate::push::run()=>Err("state_unavailable"),
         _=crate::recovery::run()=>Err("state_unavailable"),

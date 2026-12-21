@@ -101,13 +101,19 @@ pub fn build_rocket() -> rocket::Rocket<rocket::Build> {
     rocket::build().mount("/", routes![index, discover])
 }
 
+// Local operator check only. Do not proxy this route to phones.
+#[get("/local/recovery-ready")]
+fn recovery_ready() -> &'static str {
+    "remote-control/v1"
+}
+
 pub fn build_recovery_rocket() -> rocket::Rocket<rocket::Build> {
-    rocket::build().mount("/", routes![check_pending, ack_command])
+    rocket::build().mount("/", routes![check_pending, ack_command, recovery_ready])
 }
 
 /// Explicit opt-in loopback-only listener serving strictly the Ed25519
 /// device-authenticated recovery check/ack endpoints (no discovery, no admin,
-/// no readiness). Closed by default unless `recovery_port` / `MOLLY_RECOVERY_PORT`
+/// separate from messaging readiness). Closed by default unless `recovery_port` / `MOLLY_RECOVERY_PORT`
 /// is explicitly configured.
 pub async fn launch_recovery() -> Result<(), &'static str> {
     let Some(port) = config::get_recovery_port() else {

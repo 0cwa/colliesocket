@@ -213,11 +213,15 @@ pub async fn run(command: &RecoveryCommand) -> Result<Value, &'static str> {
         RecoveryCommand::GrantStatus {
             account_id,
             receiver_id,
-        } => crate::recovery::query_grant_status(
-            std::path::Path::new(crate::config::get_db()),
-            account_id,
-            receiver_id,
-        ),
+        } => {
+            let mut result = crate::recovery::query_grant_status(
+                std::path::Path::new(crate::config::get_db()),
+                account_id,
+                receiver_id,
+            )?;
+            result["listener_available"] = Value::Bool(crate::recovery::listener_available().await);
+            Ok(result)
+        }
         RecoveryCommand::Status { command_id } => {
             crate::recovery::query_status(std::path::Path::new(crate::config::get_db()), command_id)
         }

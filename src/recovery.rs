@@ -1350,12 +1350,31 @@ pub fn expire_stale_recovery(db_path: &Path, current_time: i64) -> Result<usize,
 /// Durably enqueues a pre-authorized `remote-control/v1` envelope after
 /// **verifying its Ed25519 signature against the stored controller key** and
 /// checking grant scope (`erase_only` rejects `lock`).
+#[cfg(test)]
 pub fn enqueue_recovery_envelope(
     db_path: &Path,
     account_id: &str,
     receiver_id: &str,
     payload_bytes: &[u8],
     current_time: i64,
+) -> Result<Value, &'static str> {
+    enqueue_checked(
+        db_path,
+        account_id,
+        receiver_id,
+        payload_bytes,
+        current_time,
+        true,
+    )
+}
+
+fn enqueue_checked(
+    db_path: &Path,
+    account_id: &str,
+    receiver_id: &str,
+    payload_bytes: &[u8],
+    current_time: i64,
+    listener_available: bool,
 ) -> Result<Value, &'static str> {
     let target = lookup_active_v4_receiver(db_path, account_id, receiver_id)?;
     let install_bytes = parse_uuidv4(&target.installation_id).map_err(|e| e.code())?;
@@ -1386,6 +1405,9 @@ pub fn enqueue_recovery_envelope(
         return Err("reachability_not_armed");
     }
 
+    if cmd.delivery_mode == DeliveryMode::UntilReconnect && !listener_available {
+        return Err("recovery_listener_unavailable");
+    }
     let command_id = format_uuidv4(&cmd.command_id);
     let stripped = strip_validated_padding(payload_bytes).map_err(|e| e.code())?;
     let envelope_json = std::str::from_utf8(stripped).map_err(|_| "invalid_utf8")?;
@@ -1718,6 +1740,23 @@ pub fn query_grant_status(
     } else {
         observed_reachability(conn, account_id, receiver_id, grant_revision)?
     };
+    let mut stmt = conn
+        .prepare(
+            "SELECT command_id, action, delivery_mode, expires_at, state FROM recovery_commands
+         WHERE account_id=?1 AND receiver_id=?2 AND grant_revision=?3
+           AND state IN ('queued','accepted_by_provider') AND (delivery_mode=1 OR expires_at>?4)
+         ORDER BY issued_at, command_id",
+        )
+        .map_err(|_| "db_unavailable")?;
+    let pending = stmt.query_map(params![account_id,receiver_id,grant_revision,now()], |r| {
+        Ok(json!({
+            "command_id": r.get::<_, String>(0)?, "action": r.get::<_, String>(1)?,
+            "delivery_mode": if r.get::<_, i64>(2)? == 1 { "until_reconnect" } else { "bounded_ttl" },
+            "expires_at": r.get::<_, i64>(3)?, "state": r.get::<_, String>(4)?,
+        }))
+    }).map_err(|_| "db_unavailable")?.collect::<Result<Vec<_>,_>>().map_err(|_| "db_unavailable")?;
+    let messaging_active = lookup_active_v4_receiver(db_path, account_id, receiver_id)
+        .is_ok_and(|target| target.subscription.is_some());
     Ok(json!({
         "account_id": account_id,
         "receiver_id": receiver_id,
@@ -1732,6 +1771,8 @@ pub fn query_grant_status(
         "link_state": link_state,
         "scope": scope,
         "confirmed_at": confirmed_at,
+        "messaging_active": messaging_active,
+        "pending": pending,
         "reachability": reachability,
     }))
 }
@@ -2071,7 +2112,8 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
                 "delivery_mode": claim.delivery_mode.as_str(),
                 "expires_at": claim.expires_at,
                 "attempts": claim.attempts,
-                "state": mapped,
+                "state": next_state,
+                "wake_hint_state": mapped,
                 "http_status": status,
                 "device_receipt_verified": false,
             }))
@@ -2193,6 +2235,33 @@ pub async fn run() {
     }
 }
 
+pub async fn listener_available() -> bool {
+    let Some(port) = config::get_recovery_port() else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(1))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(response) = client
+        .get(format!("http://127.0.0.1:{port}/local/recovery-ready"))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    response.status().is_success()
+        && response.content_length() == Some(17)
+        && response
+            .text()
+            .await
+            .is_ok_and(|text| text == "remote-control/v1")
+}
+
 pub async fn relay_envelope(
     account_id: &str,
     receiver_id: &str,
@@ -2200,12 +2269,13 @@ pub async fn relay_envelope(
 ) -> Result<Value, &'static str> {
     let db_path = Path::new(config::get_db());
     let current_time = now();
-    let enqueued = enqueue_recovery_envelope(
+    let enqueued = enqueue_checked(
         db_path,
         account_id,
         receiver_id,
         payload_bytes,
         current_time,
+        listener_available().await,
     )?;
     let command_id = enqueued["command_id"]
         .as_str()
@@ -2477,7 +2547,14 @@ mod tests {
         )
         .unwrap();
         let erase_pay = encode_payload(&sign_command(&seed, &erase_cmd).unwrap()).unwrap();
+        assert_eq!(
+            enqueue_checked(&db, &acct, &recv_erase, &erase_pay, t0, false).unwrap_err(),
+            "recovery_listener_unavailable"
+        );
         let enq = enqueue_recovery_envelope(&db, &acct, &recv_erase, &erase_pay, t0).unwrap();
+        let status = query_grant_status(&db, &acct, &recv_erase).unwrap();
+        assert_eq!(status["pending"][0]["command_id"], enq["command_id"]);
+        assert_eq!(status["messaging_active"], false);
         assert_eq!(enq["delivery_mode"], "until_reconnect");
         assert_eq!(enq["state"], "queued");
 
