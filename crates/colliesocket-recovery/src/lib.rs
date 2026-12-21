@@ -13,6 +13,7 @@ pub const MAX_LIFETIME_SECONDS: i64 = 86_400;
 pub const CLOCK_TOLERANCE_SECONDS: i64 = 60;
 pub const MAX_PRODUCT_BYTES: usize = 64;
 pub const MAX_JSON_BYTES: usize = 3072;
+pub const MAX_PLAINTEXT_BYTES: usize = 3993;
 pub const SIGNATURE_BYTES: usize = 64;
 pub const PUBLIC_KEY_BYTES: usize = 32;
 pub const SEED_BYTES: usize = 32;
@@ -466,14 +467,22 @@ pub fn encode_payload(frame: &[u8]) -> Result<Vec<u8>, RecoveryError> {
 }
 
 fn parse_strict_wrapper(payload_bytes: &[u8]) -> Result<Vec<u8>, RecoveryError> {
-    if payload_bytes.len() > MAX_JSON_BYTES {
+    if payload_bytes.len() > MAX_PLAINTEXT_BYTES {
         return Err(RecoveryError::PayloadTooLarge);
     }
-    if payload_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+    // Strip only contract ASCII space (0x20) trailing padding.
+    let mut end = payload_bytes.len();
+    while end > 0 && payload_bytes[end - 1] == b' ' {
+        end -= 1;
+    }
+    let trimmed_bytes = &payload_bytes[..end];
+    if trimmed_bytes.len() > MAX_JSON_BYTES {
+        return Err(RecoveryError::PayloadTooLarge);
+    }
+    if trimmed_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(RecoveryError::Bom);
     }
-    let text = std::str::from_utf8(payload_bytes).map_err(|_| RecoveryError::InvalidUtf8)?;
-    let trimmed = text.trim_end_matches(' ');
+    let trimmed = std::str::from_utf8(trimmed_bytes).map_err(|_| RecoveryError::InvalidUtf8)?;
 
     // Reject duplicate keys in the top-level JSON object before deserializing.
     let mut de = serde_json::Deserializer::from_str(trimmed);
@@ -746,6 +755,52 @@ mod tests {
             )
             .unwrap_err(),
             RecoveryError::Bom
+        );
+    }
+
+    #[test]
+    fn accepts_production_padded_3993_bytes_and_rejects_3994() {
+        let (seed, pk) = generate_keypair();
+        let install = random_uuidv4();
+        let now = 1_766_300_000;
+        let cmd = Command::new(
+            Action::Lock,
+            "collieim-android-trailblazer".to_owned(),
+            install,
+            1,
+            random_uuidv4(),
+            now,
+            now + 3600,
+        )
+        .unwrap();
+        let mut padded = encode_payload(&sign_command(&seed, &cmd).unwrap()).unwrap();
+        assert!(padded.len() <= MAX_JSON_BYTES);
+        padded.resize(MAX_PLAINTEXT_BYTES, b' ');
+        assert_eq!(padded.len(), MAX_PLAINTEXT_BYTES);
+
+        let verified = verify_payload(
+            &padded,
+            &pk,
+            "collieim-android-trailblazer",
+            install,
+            1,
+            now,
+        )
+        .unwrap();
+        assert_eq!(verified, cmd);
+
+        padded.push(b' ');
+        assert_eq!(
+            verify_payload(
+                &padded,
+                &pk,
+                "collieim-android-trailblazer",
+                install,
+                1,
+                now
+            )
+            .unwrap_err(),
+            RecoveryError::PayloadTooLarge
         );
     }
 }

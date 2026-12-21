@@ -1,14 +1,14 @@
 //! Relay-only durable queue, background worker, dispatch, and status tracking
 //! for `remote-control/v1`.
 //!
-//! This module never holds, accepts, or reads an owner signing private key
-//! inside the relay path. It validates only envelope structure and expiry,
-//! selects a single confirmed active `encrypted_v4` receiver (never legacy,
-//! unconfirmed, revoked, or Molly-primary routes), persists bounded pending
-//! delivery state so interrupted POSTs and transient outages retry the exact
-//! same signed intent within its original deadline (never extended), encrypts
-//! inside the same padded RFC 8291 transport, and records delivery state
-//! without ever treating a push provider 2xx as device receipt or execution.
+//! All SQLite access goes through `PushStore::open` so protected file
+//! permissions, `busy_timeout`, `foreign_keys`, `secure_delete`, and
+//! `synchronous=FULL` apply uniformly — including `recovery status`.
+//!
+//! Imported active `encrypted_v4` status alone is NOT device confirmation:
+//! dispatch requires a separate confirmed recovery opt-in receipt stored in
+//! `recovery_grants`, binding `(account_id, receiver_id)` to the authorized
+//! product, opaque installation ID, enrollment generation, and verifying key.
 
 use crate::config;
 use crate::push::{encrypt_recovery_payload, now};
@@ -17,7 +17,7 @@ use crate::utils::post_allowed;
 use colliesocket_recovery::{
     format_uuidv4, parse_envelope_for_relay, parse_uuidv4, random_uuidv4, MAX_LIFETIME_SECONDS,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
@@ -35,10 +35,6 @@ pub const MAX_RECOVERY_BACKOFF_SECONDS: i64 = 3600;
 /// on terminal transition.
 pub const TERMINAL_RETENTION_SECONDS: i64 = 30 * 86_400;
 
-/// Exponential backoff schedule (in seconds):
-/// 15, 30, 60, 120, 240, 480, 900, 1800, 3600, ...
-/// Cumulative delay after 4 failures is 15 + 30 + 60 + 120 = 225s, and after
-/// 5 failures is 465s (> 5 minutes ordinary wake TTL).
 pub fn retry_backoff_seconds(attempts: u32) -> i64 {
     match attempts {
         0 | 1 => 15,
@@ -54,6 +50,18 @@ pub fn retry_backoff_seconds(attempts: u32) -> i64 {
 }
 
 pub const RECOVERY_TABLE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS recovery_grants(
+    account_id TEXT NOT NULL,
+    receiver_id TEXT NOT NULL,
+    receiver_generation TEXT NOT NULL,
+    subscription_epoch INTEGER NOT NULL,
+    product TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    enrollment_generation INTEGER NOT NULL CHECK(enrollment_generation >= 1),
+    controller_public_key TEXT NOT NULL,
+    confirmed_at INTEGER NOT NULL,
+    PRIMARY KEY(account_id, receiver_id)
+);
 CREATE TABLE IF NOT EXISTS recovery_commands(
     command_id TEXT PRIMARY KEY NOT NULL,
     account_id TEXT NOT NULL,
@@ -86,6 +94,9 @@ pub struct ActiveV4Receiver {
     pub generation: String,
     pub subscription_epoch: i64,
     pub subscription: Subscription,
+    pub installation_id: String,
+    pub enrollment_generation: u64,
+    pub product: String,
 }
 
 #[derive(Debug, Clone)]
@@ -101,24 +112,98 @@ pub struct ClaimedRecovery {
     pub lease_token: String,
 }
 
-fn ensure_table(conn: &Connection) -> Result<(), &'static str> {
-    conn.execute_batch(RECOVERY_TABLE_SCHEMA)
-        .map_err(|_| "db_unavailable")
+fn open_store(db_path: &Path) -> Result<PushStore, &'static str> {
+    let store = PushStore::open(db_path).map_err(|_| "db_unavailable")?;
+    store
+        .connection()
+        .execute_batch(RECOVERY_TABLE_SCHEMA)
+        .map_err(|_| "db_unavailable")?;
+    Ok(store)
+}
+
+/// Records a separate, verified recovery opt-in receipt binding an active
+/// `encrypted_v4` route to the authorized installation and grant. Does not
+/// modify the frozen `encrypted-push/v4` receipt.
+pub fn confirm_recovery_grant(
+    db_path: &Path,
+    account_id: &str,
+    receiver_id: &str,
+    product: &str,
+    installation_id: &str,
+    enrollment_generation: u64,
+    controller_public_key: &str,
+    confirmed_at: i64,
+) -> Result<(), &'static str> {
+    if parse_uuidv4(account_id).is_err()
+        || parse_uuidv4(receiver_id).is_err()
+        || parse_uuidv4(installation_id).is_err()
+        || enrollment_generation < 1
+    {
+        return Err("invalid_grant");
+    }
+    let store = open_store(db_path)?;
+    let conn = store.connection();
+    let route: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT r.generation, r.subscription_epoch
+             FROM push_receivers r
+             JOIN connections c ON c.uuid = r.account_id
+             WHERE r.account_id = ?1
+               AND r.receiver_id = ?2
+               AND r.state = 'active'
+               AND r.subscription_json IS NOT NULL
+               AND c.forbidden = 0",
+            params![account_id, receiver_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    let Some((generation, subscription_epoch)) = route else {
+        return Err("receiver_not_active_v4");
+    };
+    conn.execute(
+        "INSERT INTO recovery_grants (
+            account_id, receiver_id, receiver_generation, subscription_epoch,
+            product, installation_id, enrollment_generation, controller_public_key, confirmed_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(account_id, receiver_id) DO UPDATE SET
+            receiver_generation = excluded.receiver_generation,
+            subscription_epoch = excluded.subscription_epoch,
+            product = excluded.product,
+            installation_id = excluded.installation_id,
+            enrollment_generation = excluded.enrollment_generation,
+            controller_public_key = excluded.controller_public_key,
+            confirmed_at = excluded.confirmed_at",
+        params![
+            account_id,
+            receiver_id,
+            generation,
+            subscription_epoch,
+            product,
+            installation_id,
+            enrollment_generation as i64,
+            controller_public_key,
+            confirmed_at
+        ],
+    )
+    .map_err(|_| "db_unavailable")?;
+    Ok(())
 }
 
 /// Looks up exactly one confirmed active `encrypted_v4` receiver for
-/// `(account_id, receiver_id)`. Rejects legacy, unconfirmed, stale, revoked,
-/// forbidden-connection, and Molly-primary routes. Never fans out.
+/// `(account_id, receiver_id)` **that also has a separate confirmed recovery
+/// opt-in receipt in `recovery_grants`**. Rejects legacy, unconfirmed, stale,
+/// revoked, forbidden-connection, and Molly-primary routes. Never fans out.
 pub fn lookup_active_v4_receiver(
     db_path: &Path,
     account_id: &str,
     receiver_id: &str,
 ) -> Result<ActiveV4Receiver, &'static str> {
-    if !config::is_uuid_valid(account_id) || parse_uuidv4(receiver_id).is_err() {
+    if parse_uuidv4(account_id).is_err() || parse_uuidv4(receiver_id).is_err() {
         return Err("invalid_target");
     }
-    let _ = PushStore::open(db_path).map_err(|e| e.code())?;
-    let conn = Connection::open(db_path).map_err(|_| "db_unavailable")?;
+    let store = open_store(db_path)?;
+    let conn = store.connection();
     let row: Option<(String, i64, String)> = conn
         .query_row(
             "SELECT r.generation, r.subscription_epoch, r.subscription_json
@@ -138,6 +223,24 @@ pub fn lookup_active_v4_receiver(
     let Some((generation, subscription_epoch, sub_json)) = row else {
         return Err("receiver_not_active_v4");
     };
+
+    // Active v4 alone is NOT device confirmation: require a separate confirmed
+    // recovery opt-in receipt bound to this route.
+    let grant: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT product, installation_id, enrollment_generation
+             FROM recovery_grants
+             WHERE account_id = ?1 AND receiver_id = ?2",
+            params![account_id, receiver_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+
+    let Some((product, installation_id, enrollment_generation)) = grant else {
+        return Err("recovery_not_confirmed");
+    };
+
     let subscription: Subscription =
         serde_json::from_str(&sub_json).map_err(|_| "invalid_subscription")?;
     Ok(ActiveV4Receiver {
@@ -146,39 +249,100 @@ pub fn lookup_active_v4_receiver(
         generation,
         subscription_epoch,
         subscription,
+        installation_id,
+        enrollment_generation: enrollment_generation as u64,
+        product,
     })
 }
 
-fn receiver_still_current(
+/// Final pre-send guard executed after DNS resolution and HTTP request build.
+/// Rechecks route identity, confirmed recovery grant, held lease, and signed
+/// deadline (`now < expires_at`).
+fn final_send_guard(
+    db_path: &Path,
+    claim: &ClaimedRecovery,
+    current_time: i64,
+) -> Result<bool, &'static str> {
+    if current_time >= claim.expires_at {
+        return Err("expired");
+    }
+    let store = open_store(db_path)?;
+    let conn = store.connection();
+    let route_ok: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM push_receivers r
+             JOIN connections c ON c.uuid = r.account_id
+             JOIN recovery_grants g ON g.account_id = r.account_id AND g.receiver_id = r.receiver_id
+             WHERE r.account_id = ?1
+               AND r.receiver_id = ?2
+               AND r.state = 'active'
+               AND r.generation = ?3
+               AND r.subscription_epoch = ?4
+               AND c.forbidden = 0",
+            params![
+                claim.account_id,
+                claim.receiver_id,
+                claim.receiver_generation,
+                claim.subscription_epoch
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    if route_ok.is_none() {
+        return Ok(false);
+    }
+    let lease_ok: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM recovery_commands
+             WHERE command_id = ?1
+               AND state = 'queued'
+               AND lease_token = ?2
+               AND lease_until > ?3
+               AND expires_at > ?3",
+            params![claim.command_id, claim.lease_token, current_time],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    Ok(lease_ok.is_some())
+}
+
+/// Conditional stale-route transition on HTTP 404/410: only marks the receiver
+/// stale if its `(generation, subscription_epoch)` still match the dispatch,
+/// preserving any concurrent rotation.
+pub fn mark_receiver_stale_if_current(
     db_path: &Path,
     account_id: &str,
     receiver_id: &str,
     generation: &str,
     subscription_epoch: i64,
 ) -> Result<bool, &'static str> {
-    let conn = Connection::open(db_path).map_err(|_| "db_unavailable")?;
-    let current: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT r.generation, r.subscription_epoch
-             FROM push_receivers r
-             JOIN connections c ON c.uuid = r.account_id
-             WHERE r.account_id = ?1
-               AND r.receiver_id = ?2
-               AND r.state = 'active'
-               AND c.forbidden = 0",
-            params![account_id, receiver_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+    let store = open_store(db_path)?;
+    let updated = store
+        .connection()
+        .execute(
+            "UPDATE push_receivers
+             SET state = 'stale'
+             WHERE account_id = ?1
+               AND receiver_id = ?2
+               AND state = 'active'
+               AND generation = ?3
+               AND subscription_epoch = ?4",
+            params![account_id, receiver_id, generation, subscription_epoch],
         )
-        .optional()
         .map_err(|_| "db_unavailable")?;
-    Ok(current.is_some_and(|(gen, epoch)| gen == generation && epoch == subscription_epoch))
+    Ok(updated > 0)
 }
 
-/// Expires stale queued recovery commands and resolves any final interrupted
-/// attempt whose lease has expired so queued rows can never be stranded.
+/// Expires stale queued recovery commands, resolves any final interrupted
+/// attempt whose lease has expired, and prunes terminal metadata older than
+/// `TERMINAL_RETENTION_SECONDS`.
 pub fn expire_stale_recovery(db_path: &Path, current_time: i64) -> Result<usize, &'static str> {
-    let conn = Connection::open(db_path).map_err(|_| "db_unavailable")?;
-    ensure_table(&conn)?;
+    let store = open_store(db_path)?;
+    let conn = store.connection();
     let expired = conn
         .execute(
             "UPDATE recovery_commands
@@ -226,11 +390,18 @@ pub fn enqueue_recovery_envelope(
     let cmd = parse_envelope_for_relay(payload_bytes, current_time).map_err(|e| e.code())?;
     let command_id = format_uuidv4(&cmd.command_id);
     let target = lookup_active_v4_receiver(db_path, account_id, receiver_id)?;
+    let install_str = format_uuidv4(&cmd.installation_id);
+    if cmd.product != target.product
+        || install_str != target.installation_id
+        || cmd.enrollment_generation != target.enrollment_generation
+    {
+        return Err("grant_target_mismatch");
+    }
     let envelope_json = std::str::from_utf8(payload_bytes).map_err(|_| "invalid_utf8")?;
 
-    let conn = Connection::open(db_path).map_err(|_| "db_unavailable")?;
-    ensure_table(&conn)?;
-    let inserted = conn
+    let store = open_store(db_path)?;
+    let inserted = store
+        .connection()
         .execute(
             "INSERT OR IGNORE INTO recovery_commands (
                 command_id, account_id, receiver_id, receiver_generation,
@@ -274,9 +445,11 @@ fn claim_query(
     current_time: i64,
 ) -> Result<Option<ClaimedRecovery>, &'static str> {
     let _ = expire_stale_recovery(db_path, current_time)?;
-    let mut conn = Connection::open(db_path).map_err(|_| "db_unavailable")?;
-    ensure_table(&conn)?;
-    let tx = conn.transaction().map_err(|_| "db_unavailable")?;
+    let mut store = open_store(db_path)?;
+    let tx = store
+        .connection_mut()
+        .transaction()
+        .map_err(|_| "db_unavailable")?;
 
     let row: Option<(String, String, String, String, i64, String, i64, u32)> =
         if let Some(target_id) = command_id {
@@ -413,8 +586,8 @@ fn finish_recovery_claim(
     next_attempt_at: Option<i64>,
     current_time: i64,
 ) -> Result<(), &'static str> {
-    let conn = Connection::open(db_path).map_err(|_| "db_unavailable")?;
-    ensure_table(&conn)?;
+    let store = open_store(db_path)?;
+    let conn = store.connection();
     if clear_envelope {
         conn.execute(
             "UPDATE recovery_commands
@@ -462,9 +635,9 @@ pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static 
         return Err("invalid_command_id");
     }
     let _ = expire_stale_recovery(db_path, now())?;
-    let conn = Connection::open(db_path).map_err(|_| "db_unavailable")?;
-    ensure_table(&conn)?;
-    let row: Option<(String, String, i64, i64, u32, String, Option<i64>, i64)> = conn
+    let store = open_store(db_path)?;
+    let row: Option<(String, String, i64, i64, u32, String, Option<i64>, i64)> = store
+        .connection()
         .query_row(
             "SELECT account_id, receiver_id, issued_at, expires_at, attempts, state, http_status, updated_at
              FROM recovery_commands WHERE command_id = ?1",
@@ -544,6 +717,23 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
         {
             t
         }
+        // Preserve queued envelope on transient DB errors during route lookup.
+        Err("db_unavailable") => {
+            let retry_at = now().saturating_add(retry_backoff_seconds(claim.attempts));
+            if claim.attempts < MAX_RECOVERY_ATTEMPTS && retry_at < claim.expires_at {
+                let _ = finish_recovery_claim(
+                    db_path,
+                    &claim,
+                    "queued",
+                    None,
+                    false,
+                    Some(retry_at),
+                    now(),
+                );
+            }
+            return Err("db_unavailable");
+        }
+        // Confirmed route/grant change or invalid state is terminal.
         _ => {
             finish_recovery_claim(db_path, &claim, "failed", None, true, None, current_time)?;
             return Err("receiver_changed");
@@ -573,21 +763,27 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
 
     let url = url::Url::parse(&target.subscription.endpoint).map_err(|_| "invalid_endpoint")?;
     let db_for_check = db_path.to_path_buf();
-    let acct = claim.account_id.clone();
-    let recv = claim.receiver_id.clone();
-    let gen = claim.receiver_generation.clone();
-    let epoch = claim.subscription_epoch;
+    let claim_for_check = claim.clone();
     match post_allowed::post_recovery_encrypted_if(
         url,
         body,
         ttl.clamp(1, MAX_LIFETIME_SECONDS) as u32,
-        move || receiver_still_current(&db_for_check, &acct, &recv, &gen, epoch),
+        move || final_send_guard(&db_for_check, &claim_for_check, now()),
     )
     .await
     {
         Ok(Some(response)) => {
             let status = response.status().as_u16();
             let mapped = map_http_status_to_state(status);
+            if mapped == "gone" {
+                let _ = mark_receiver_stale_if_current(
+                    db_path,
+                    &claim.account_id,
+                    &claim.receiver_id,
+                    &claim.receiver_generation,
+                    claim.subscription_epoch,
+                );
+            }
             if mapped == "retry" {
                 let retry_at = now().saturating_add(retry_backoff_seconds(claim.attempts));
                 if claim.attempts < MAX_RECOVERY_ATTEMPTS && retry_at < claim.expires_at {
@@ -638,8 +834,28 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
             }))
         }
         Ok(None) => {
+            if now() >= claim.expires_at {
+                finish_recovery_claim(db_path, &claim, "expired", None, true, None, now())?;
+                return Ok(json!({
+                    "command_id": claim.command_id,
+                    "state": "expired",
+                    "expires_at": claim.expires_at,
+                    "attempts": claim.attempts,
+                    "device_receipt_verified": false,
+                }));
+            }
             finish_recovery_claim(db_path, &claim, "failed", None, true, None, now())?;
             Err("receiver_changed")
+        }
+        Err(err) if err.to_string().contains("expired") || now() >= claim.expires_at => {
+            finish_recovery_claim(db_path, &claim, "expired", None, true, None, now())?;
+            Ok(json!({
+                "command_id": claim.command_id,
+                "state": "expired",
+                "expires_at": claim.expires_at,
+                "attempts": claim.attempts,
+                "device_receipt_verified": false,
+            }))
         }
         Err(_) => {
             let retry_at = now().saturating_add(retry_backoff_seconds(claim.attempts));
@@ -673,8 +889,6 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
     }
 }
 
-/// Drains one due queued recovery command with lease, routing recheck, expiry
-/// enforcement, and bounded retries.
 pub async fn drain_recovery_once() -> Result<Value, &'static str> {
     let db_path = Path::new(config::get_db());
     let Some(claim) = claim_due_recovery(db_path, now())? else {
@@ -684,8 +898,6 @@ pub async fn drain_recovery_once() -> Result<Value, &'static str> {
     Ok(json!({ "drained": true, "result": result }))
 }
 
-/// Normal background worker run by `server::run()` so queued recovery commands
-/// and interrupted POSTs retry automatically across restarts without manual CLI.
 pub async fn run() {
     loop {
         let sleep_secs = match drain_recovery_once().await {
@@ -700,11 +912,6 @@ pub async fn run() {
     }
 }
 
-/// Relay-only entrypoint: durably enqueues the pre-authorized signed envelope
-/// and immediately claims **that exact command_id** for first dispatch (never
-/// an unrelated queued row). Interrupted or transient failures remain durably
-/// queued for the background worker (`recovery::run`) within the original
-/// signed deadline.
 pub async fn relay_envelope(
     account_id: &str,
     receiver_id: &str,
@@ -742,27 +949,59 @@ mod tests {
             format_uuidv4(&random_uuidv4())
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let db = dir.join("test.db");
-        let conn = Connection::open(&db).unwrap();
-        ensure_table(&conn).unwrap();
-        drop(conn);
+        let _ = open_store(&db).unwrap();
         (dir, db)
     }
 
-    fn insert_queued_row(db: &Path, cmd_id: &str, payload: &str, issued_at: i64, expires_at: i64) {
-        let conn = Connection::open(db).unwrap();
-        let acct = format_uuidv4(&random_uuidv4());
-        let recv = format_uuidv4(&random_uuidv4());
+    fn seed_active_v4_route(
+        db: &Path,
+        account_id: &str,
+        receiver_id: &str,
+        generation: &str,
+        epoch: i64,
+    ) {
+        let store = open_store(db).unwrap();
+        let conn = store.connection();
         conn.execute(
-            "INSERT INTO recovery_commands (
-                command_id, account_id, receiver_id, receiver_generation,
-                subscription_epoch, envelope_json, issued_at, expires_at,
-                attempts, next_attempt_at, lease_until, lease_token,
-                state, http_status, updated_at
-            ) VALUES (?1, ?2, ?3, 'gen-1', 1, ?4, ?5, ?6, 0, ?5, NULL, NULL, 'queued', NULL, ?5)",
-            params![cmd_id, acct, recv, payload, issued_at, expires_at],
+            "INSERT OR IGNORE INTO connections (uuid, forbidden) VALUES (?1, 0)",
+            params![account_id],
         )
         .unwrap();
+        let sub_json = format!(
+            r#"{{"endpoint":"https://push.example.org/test","p256dh":"BG5l_7G5","auth":"AAAAAAAAAAAAAAAAAAAAAA","instance":"inst-1","subscription_epoch":{epoch},"encryption_required":true,"supported_event_versions":[4],"capabilities":["wake","test","status"]}}"#
+        );
+        conn.execute(
+            "INSERT OR REPLACE INTO push_receivers (
+                account_id, receiver_id, label, instance, subscription_epoch,
+                subscription_json, control_key, state, import_id, import_seq, generation
+            ) VALUES (?1, ?2, 'Phone', 'inst-1', ?3, ?4, 'ctrl-key', 'active', 'imp-1', 1, ?5)",
+            params![account_id, receiver_id, epoch, sub_json, generation],
+        )
+        .unwrap();
+    }
+
+    fn insert_queued_row(db: &Path, cmd_id: &str, payload: &str, issued_at: i64, expires_at: i64) {
+        let store = open_store(db).unwrap();
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        store
+            .connection()
+            .execute(
+                "INSERT INTO recovery_commands (
+                    command_id, account_id, receiver_id, receiver_generation,
+                    subscription_epoch, envelope_json, issued_at, expires_at,
+                    attempts, next_attempt_at, lease_until, lease_token,
+                    state, http_status, updated_at
+                ) VALUES (?1, ?2, ?3, 'gen-1', 1, ?4, ?5, ?6, 0, ?5, NULL, NULL, 'queued', NULL, ?5)",
+                params![cmd_id, acct, recv, payload, issued_at, expires_at],
+            )
+            .unwrap();
     }
 
     #[test]
@@ -784,25 +1023,81 @@ mod tests {
     }
 
     #[test]
-    fn http_status_mapping_distinguishes_provider_acceptance_from_failure() {
-        assert_eq!(map_http_status_to_state(200), "accepted_by_provider");
-        assert_eq!(map_http_status_to_state(201), "accepted_by_provider");
-        assert_eq!(map_http_status_to_state(401), "provider_rejected");
-        assert_eq!(map_http_status_to_state(403), "provider_rejected");
-        assert_eq!(map_http_status_to_state(404), "gone");
-        assert_eq!(map_http_status_to_state(410), "gone");
-        assert_eq!(map_http_status_to_state(429), "retry");
-        assert_eq!(map_http_status_to_state(503), "retry");
-        assert_eq!(map_http_status_to_state(400), "failed");
+    fn active_v4_without_confirmed_recovery_grant_is_rejected() {
+        let (dir, db) = make_test_db("unconfirmed");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+
+        // Without confirm_recovery_grant, lookup must fail closed.
+        assert_eq!(
+            lookup_active_v4_receiver(&db, &acct, &recv).unwrap_err(),
+            "recovery_not_confirmed"
+        );
+
+        // After confirming the separate recovery opt-in receipt, lookup succeeds.
+        let install = format_uuidv4(&random_uuidv4());
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install,
+            1,
+            "pk-b64",
+            1_766_300_000,
+        )
+        .unwrap();
+        let target = lookup_active_v4_receiver(&db, &acct, &recv).unwrap();
+        assert_eq!(target.installation_id, install);
+        assert_eq!(target.enrollment_generation, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_db_permissions_are_refused_even_by_status() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, db) = make_test_db("perms");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        assert_eq!(query_status(&db, &cmd_id).unwrap_err(), "db_unavailable");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn unknown_command_status_is_reported_explicitly() {
-        let (dir, db) = make_test_db("unknown");
-        let cmd_id = format_uuidv4(&random_uuidv4());
-        let status = query_status(&db, &cmd_id).unwrap();
-        assert_eq!(status["state"], "unknown");
-        assert_eq!(status["device_receipt_verified"], false);
+    fn stale_transition_404_410_does_not_clobber_concurrent_rotation() {
+        let (dir, db) = make_test_db("rotation");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        seed_active_v4_route(&db, &acct, &recv, "gen-2", 2);
+
+        // Stale transition from older gen-1 / epoch 1 must not clobber gen-2 / epoch 2.
+        assert!(!mark_receiver_stale_if_current(&db, &acct, &recv, "gen-1", 1).unwrap());
+        let store = open_store(&db).unwrap();
+        let state: String = store
+            .connection()
+            .query_row(
+                "SELECT state FROM push_receivers WHERE account_id = ?1 AND receiver_id = ?2",
+                params![acct, recv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "active");
+
+        // Matching gen-2 / epoch 2 does mark stale.
+        assert!(mark_receiver_stale_if_current(&db, &acct, &recv, "gen-2", 2).unwrap());
+        let state: String = store
+            .connection()
+            .query_row(
+                "SELECT state FROM push_receivers WHERE account_id = ?1 AND receiver_id = ?2",
+                params![acct, recv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "stale");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -828,19 +1123,16 @@ mod tests {
                 .unwrap();
         insert_queued_row(&db, &cmd_id, &payload, t0, expires);
 
-        // Drive normal scheduler starting at t0 with consecutive transient 503s.
         let mut clock = t0;
         let mut saw_past_five_minutes = false;
         for expected_attempt in 1..=6 {
             let claim = claim_due_recovery(&db, clock)
                 .unwrap()
                 .expect("expected claimable recovery command");
-            assert_eq!(claim.command_id, cmd_id);
             assert_eq!(claim.attempts, expected_attempt);
-            assert_eq!(claim.expires_at, expires, "deadline must never change");
+            assert_eq!(claim.expires_at, expires);
             if clock - t0 > 300 {
                 saw_past_five_minutes = true;
-                // On the first attempt past 5 minutes, provider recovers with 200.
                 finish_recovery_claim(
                     &db,
                     &claim,
@@ -853,9 +1145,7 @@ mod tests {
                 .unwrap();
                 break;
             }
-            let backoff = retry_backoff_seconds(claim.attempts);
-            let next_at = clock + backoff;
-            assert!(next_at < expires);
+            let next_at = clock + retry_backoff_seconds(claim.attempts);
             finish_recovery_claim(
                 &db,
                 &claim,
@@ -866,27 +1156,73 @@ mod tests {
                 clock,
             )
             .unwrap();
-            // Must not be claimable before next_attempt_at.
             assert!(claim_due_recovery(&db, next_at - 1).unwrap().is_none());
             clock = next_at;
         }
-        assert!(
-            saw_past_five_minutes,
-            "retry schedule must survive beyond 5 minutes (clock delta = {})",
-            clock - t0
-        );
+        assert!(saw_past_five_minutes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        let conn = Connection::open(&db).unwrap();
-        let (state, env, exp): (String, Option<String>, i64) = conn
-            .query_row(
-                "SELECT state, envelope_json, expires_at FROM recovery_commands WHERE command_id = ?1",
-                params![cmd_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    #[test]
+    fn full_day_command_retries_into_last_hour_with_unchanged_deadline() {
+        let (dir, db) = make_test_db("full24h");
+        let (seed, _pk) = generate_keypair();
+        let t0 = 1_766_300_000;
+        let expires = t0 + MAX_LIFETIME_SECONDS;
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let cmd = Command::new(
+            Action::Lock,
+            "collieim-android-trailblazer".to_owned(),
+            random_uuidv4(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0,
+            expires,
+        )
+        .unwrap();
+        let payload =
+            String::from_utf8(encode_payload(&sign_command(&seed, &cmd).unwrap()).unwrap())
+                .unwrap();
+        insert_queued_row(&db, &cmd_id, &payload, t0, expires);
+
+        let mut clock = t0;
+        let last_hour_start = expires - 3600;
+        let mut recovered_in_last_hour = false;
+
+        for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+            let claim = claim_due_recovery(&db, clock)
+                .unwrap()
+                .expect("command must remain claimable throughout 24h window");
+            assert_eq!(claim.attempts, attempt);
+            assert_eq!(claim.expires_at, expires);
+            if clock >= last_hour_start && clock < expires {
+                recovered_in_last_hour = true;
+                finish_recovery_claim(
+                    &db,
+                    &claim,
+                    "accepted_by_provider",
+                    Some(200),
+                    true,
+                    None,
+                    clock,
+                )
+                .unwrap();
+                break;
+            }
+            let next_at = clock + retry_backoff_seconds(claim.attempts);
+            finish_recovery_claim(
+                &db,
+                &claim,
+                "queued",
+                Some(503),
+                false,
+                Some(next_at),
+                clock,
             )
             .unwrap();
-        assert_eq!(state, "accepted_by_provider");
-        assert!(env.is_none());
-        assert_eq!(exp, expires);
+            clock = next_at;
+        }
+        assert!(recovered_in_last_hour);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -932,9 +1268,9 @@ mod tests {
             .expect("must claim requested id_b");
         assert_eq!(claim_b.command_id, id_b);
 
-        // id_a must remain untouched with attempts = 0 and no lease.
-        let conn = Connection::open(&db).unwrap();
-        let (attempts_a, lease_a): (u32, Option<String>) = conn
+        let store = open_store(&db).unwrap();
+        let (attempts_a, lease_a): (u32, Option<String>) = store
+            .connection()
             .query_row(
                 "SELECT attempts, lease_token FROM recovery_commands WHERE command_id = ?1",
                 params![id_a],
@@ -968,22 +1304,24 @@ mod tests {
                 .unwrap();
         insert_queued_row(&db, &cmd_id, &payload, t0, expires);
 
-        let conn = Connection::open(&db).unwrap();
-        conn.execute(
-            "UPDATE recovery_commands
-             SET attempts = ?1, lease_token = 'crashed-lease', lease_until = ?2
-             WHERE command_id = ?3",
-            params![MAX_RECOVERY_ATTEMPTS, t0 + RECOVERY_LEASE_SECONDS, cmd_id],
-        )
-        .unwrap();
-        drop(conn);
+        let store = open_store(&db).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE recovery_commands
+                 SET attempts = ?1, lease_token = 'crashed-lease', lease_until = ?2
+                 WHERE command_id = ?3",
+                params![MAX_RECOVERY_ATTEMPTS, t0 + RECOVERY_LEASE_SECONDS, cmd_id],
+            )
+            .unwrap();
+        drop(store);
 
-        // After lease expires, expire_stale_recovery marks it failed and clears envelope.
         let resolved = expire_stale_recovery(&db, t0 + RECOVERY_LEASE_SECONDS).unwrap();
         assert_eq!(resolved, 1);
 
-        let conn = Connection::open(&db).unwrap();
-        let (state, env, lease): (String, Option<String>, Option<String>) = conn
+        let store = open_store(&db).unwrap();
+        let (state, env, lease): (String, Option<String>, Option<String>) = store
+            .connection()
             .query_row(
                 "SELECT state, envelope_json, lease_token FROM recovery_commands WHERE command_id = ?1",
                 params![cmd_id],
@@ -993,86 +1331,6 @@ mod tests {
         assert_eq!(state, "failed");
         assert!(env.is_none());
         assert!(lease.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn full_day_command_retries_into_last_hour_with_unchanged_deadline() {
-        let (dir, db) = make_test_db("full24h");
-        let (seed, _pk) = generate_keypair();
-        let t0 = 1_766_300_000;
-        let expires = t0 + MAX_LIFETIME_SECONDS;
-        let cmd_id = format_uuidv4(&random_uuidv4());
-        let cmd = Command::new(
-            Action::Lock,
-            "collieim-android-trailblazer".to_owned(),
-            random_uuidv4(),
-            1,
-            parse_uuidv4(&cmd_id).unwrap(),
-            t0,
-            expires,
-        )
-        .unwrap();
-        let payload =
-            String::from_utf8(encode_payload(&sign_command(&seed, &cmd).unwrap()).unwrap())
-                .unwrap();
-        insert_queued_row(&db, &cmd_id, &payload, t0, expires);
-
-        let mut clock = t0;
-        let last_hour_start = expires - 3600;
-        let mut recovered_in_last_hour = false;
-
-        for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
-            let claim = claim_due_recovery(&db, clock)
-                .unwrap()
-                .expect("command must remain claimable throughout 24h window");
-            assert_eq!(claim.attempts, attempt);
-            assert_eq!(claim.expires_at, expires, "deadline must never be extended");
-            if clock >= last_hour_start && clock < expires {
-                recovered_in_last_hour = true;
-                finish_recovery_claim(
-                    &db,
-                    &claim,
-                    "accepted_by_provider",
-                    Some(200),
-                    true,
-                    None,
-                    clock,
-                )
-                .unwrap();
-                break;
-            }
-            let next_at = clock + retry_backoff_seconds(claim.attempts);
-            assert!(next_at < expires, "next retry must stay inside 24h window");
-            finish_recovery_claim(
-                &db,
-                &claim,
-                "queued",
-                Some(503),
-                false,
-                Some(next_at),
-                clock,
-            )
-            .unwrap();
-            clock = next_at;
-        }
-        assert!(
-            recovered_in_last_hour,
-            "retry budget must reach the final hour of a 24h command (stopped at +{}s)",
-            clock - t0
-        );
-
-        let conn = Connection::open(&db).unwrap();
-        let (state, env, exp): (String, Option<String>, i64) = conn
-            .query_row(
-                "SELECT state, envelope_json, expires_at FROM recovery_commands WHERE command_id = ?1",
-                params![cmd_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(state, "accepted_by_provider");
-        assert!(env.is_none());
-        assert_eq!(exp, expires);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -216,9 +216,12 @@ def verify_payload(
     expected_generation: int,
     now: int,
 ) -> dict[str, Any]:
-    if len(payload_bytes) > MAX_JSON_BYTES:
+    if len(payload_bytes) > MAX_PLAINTEXT_BYTES:
         raise ValueError("payload_too_large")
-    obj = strict_json_loads(payload_bytes)
+    trimmed = payload_bytes.rstrip(b" ")
+    if len(trimmed) > MAX_JSON_BYTES:
+        raise ValueError("payload_too_large")
+    obj = strict_json_loads(trimmed)
     if set(obj.keys()) != {"protocol", "command"}:
         raise ValueError("invalid_payload_keys")
     if obj["protocol"] != PROTOCOL_DISCRIMINANT:
@@ -488,9 +491,36 @@ def verify_all() -> None:
     except ValueError as exc:
         assert str(exc) == "bom"
 
+    # Production-padded 3993-byte positive check (ASCII space padding only).
+    first_pos = data["positive"][0]
+    first_json = json.dumps(first_pos["payload"], separators=(",", ":")).encode("utf-8")
+    padded_3993 = first_json + b" " * (MAX_PLAINTEXT_BYTES - len(first_json))
+    assert len(padded_3993) == MAX_PLAINTEXT_BYTES
+    padded_decoded = verify_payload(
+        padded_3993,
+        pub_raw,
+        first_pos["expected_product"],
+        first_pos["expected_installation_id"],
+        first_pos["expected_generation"],
+        first_pos["now"],
+    )
+    assert padded_decoded == first_pos["command"]
+    try:
+        verify_payload(
+            padded_3993 + b" ",
+            pub_raw,
+            first_pos["expected_product"],
+            first_pos["expected_installation_id"],
+            first_pos["expected_generation"],
+            first_pos["now"],
+        )
+        raise AssertionError("3994-byte padded payload accepted")
+    except ValueError as exc:
+        assert str(exc) == "payload_too_large"
+
     print(
         f"remote-control/v1 conformance OK: {len(data['positive'])} positive, "
-        f"{len(data['negative'])} negative, 2 strict-JSON checks"
+        f"{len(data['negative'])} negative, 2 strict-JSON checks, 3993-byte padded check"
     )
 
 

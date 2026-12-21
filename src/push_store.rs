@@ -710,6 +710,14 @@ impl PushStore {
         Ok(Self { db })
     }
 
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.db
+    }
+
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+
     /// Read the original receipt without DNS, activation, or other mutation.
     pub fn receipt_for(&self, enrollment: &Enrollment) -> Result<Option<EnrollmentResult>> {
         enrollment.validate()?;
