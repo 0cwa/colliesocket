@@ -813,7 +813,10 @@ pub(crate) fn refresh_grant_binding_in_tx(
     if updated_grant > 0 {
         tx.execute(
             "UPDATE recovery_commands
-             SET receiver_generation = ?3, subscription_epoch = ?4
+             SET receiver_generation = ?3,
+                 subscription_epoch = ?4,
+                 lease_token = NULL,
+                 lease_until = NULL
              WHERE account_id = ?1
                AND receiver_id = ?2
                AND receiver_generation = ?5
@@ -3470,6 +3473,71 @@ mod tests {
             .unwrap_err(),
             "grant_change_requires_new_generation"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_then_refresh_then_late_failure_leaves_pending_command_intact() {
+        let (dir, db) = make_test_db("fence");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (ctrl_seed, ctrl_pk) = generate_keypair();
+        let (_dev_seed, dev_pk) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install,
+            1,
+            &b64url_encode(&ctrl_pk),
+            &b64url_encode(&dev_pk),
+            true,
+            true,
+            "armed",
+            t0,
+        )
+        .unwrap();
+
+        let cmd_id = format_uuidv4(&random_uuidv4());
+        let cmd = Command::new_with_mode(
+            Action::Erase,
+            DeliveryMode::UntilReconnect,
+            "collieim-android-trailblazer".to_owned(),
+            parse_uuidv4(&install).unwrap(),
+            1,
+            parse_uuidv4(&cmd_id).unwrap(),
+            t0,
+            0,
+        )
+        .unwrap();
+        let pay = encode_payload(&sign_command(&ctrl_seed, &cmd).unwrap()).unwrap();
+        enqueue_recovery_envelope(&db, &acct, &recv, &pay, t0).unwrap();
+
+        // Worker claims command against old gen-1 / epoch 1.
+        let stale_claim = claim_recovery_by_id(&db, &cmd_id, t0).unwrap().unwrap();
+        assert_eq!(stale_claim.receiver_generation, "gen-1");
+
+        // Authenticated refresh runs concurrently -> bumps binding AND clears stale lease.
+        seed_active_v4_route(&db, &acct, &recv, "gen-2", 2);
+        let mut store = open_store(&db).unwrap();
+        let tx = store.connection_mut().transaction().unwrap();
+        refresh_grant_binding_in_tx(&tx, &acct, &recv, ("gen-1", 1), "gen-2", 2).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+
+        // Late failure from stale worker MUST NOT clear or fail the refreshed pending command.
+        finish_recovery_claim(&db, &stale_claim, "failed", None, true, None, t0 + 1).unwrap();
+
+        let status = query_status(&db, &cmd_id).unwrap();
+        assert_eq!(status["state"], "queued");
+        let fresh_claim = claim_recovery_by_id(&db, &cmd_id, t0 + 2).unwrap().unwrap();
+        assert_eq!(fresh_claim.receiver_generation, "gen-2");
+        assert_eq!(fresh_claim.subscription_epoch, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
