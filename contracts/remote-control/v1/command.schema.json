@@ -55,5 +55,17 @@
       "type": "integer",
       "minimum": 0
     }
+  },
+  "if": {
+    "properties": { "delivery_mode": { "const": "until_reconnect" } }
+  },
+  "then": {
+    "properties": {
+      "action": { "const": "erase" },
+      "expires_at": { "const": 0 }
+    }
+  },
+  "else": {
+    "properties": { "expires_at": { "minimum": 1 } }
   }
 }
