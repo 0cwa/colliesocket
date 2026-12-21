@@ -419,60 +419,56 @@ pub fn confirm_recovery_receipt_json(
     if receipt_bytes.len() > 3072 {
         return Err("receipt_too_large");
     }
-    let obj: Value = serde_json::from_slice(receipt_bytes).map_err(|_| "invalid_receipt")?;
-    let map = obj.as_object().ok_or("invalid_receipt")?;
-    if map.get("protocol").and_then(Value::as_str) != Some("remote-control/v1") {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        protocol: String,
+        account_id: String,
+        receiver_id: String,
+        product: String,
+        installation_id: String,
+        enrollment_generation: u64,
+        controller_public_key: String,
+        device_public_key: Option<String>,
+        device_signature: Option<String>,
+        erase_allowed: bool,
+        erase_after_unlink_consented: bool,
+        reachability: String,
+        capabilities: Vec<String>,
+        // Pack may include a display label. Never use it for authorization.
+        #[serde(rename = "label")]
+        _label: Option<String>,
+    }
+
+    if receipt_bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("invalid_receipt");
+    }
+    let receipt: Receipt = serde_json::from_slice(receipt_bytes).map_err(|_| "invalid_receipt")?;
+    if receipt.protocol != "remote-control/v1" {
         return Err("wrong_protocol");
     }
-    let account_id = map
-        .get("account_id")
-        .and_then(Value::as_str)
-        .ok_or("invalid_receipt")?;
-    let receiver_id = map
-        .get("receiver_id")
-        .and_then(Value::as_str)
-        .ok_or("invalid_receipt")?;
-    let product = map
-        .get("product")
-        .and_then(Value::as_str)
-        .ok_or("invalid_receipt")?;
-    let installation_id = map
-        .get("installation_id")
-        .and_then(Value::as_str)
-        .ok_or("invalid_receipt")?;
-    let enrollment_generation = map
-        .get("enrollment_generation")
-        .and_then(Value::as_u64)
-        .ok_or("invalid_receipt")?;
-    let controller_public_key = map
-        .get("controller_public_key")
-        .and_then(Value::as_str)
-        .ok_or("invalid_receipt")?;
-    let device_public_key = map
-        .get("device_public_key")
-        .and_then(Value::as_str)
+    let account_id = receipt.account_id.as_str();
+    let receiver_id = receipt.receiver_id.as_str();
+    let product = receipt.product.as_str();
+    let installation_id = receipt.installation_id.as_str();
+    let enrollment_generation = receipt.enrollment_generation;
+    let controller_public_key = receipt.controller_public_key.as_str();
+    let device_public_key = receipt
+        .device_public_key
+        .as_deref()
         .ok_or("device_key_required")?;
-    let device_signature = map
-        .get("device_signature")
-        .and_then(Value::as_str)
+    let device_signature = receipt
+        .device_signature
+        .as_deref()
         .ok_or("device_signature_required")?;
-    let erase_allowed = map
-        .get("erase_allowed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let erase_after_unlink_consented = map
-        .get("erase_after_unlink_consented")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let reachability = map
-        .get("reachability")
-        .and_then(Value::as_str)
-        .unwrap_or("armed");
-    let caps = map
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .ok_or("invalid_receipt")?;
-    if !caps.iter().any(|v| v.as_str() == Some("remote-control/v1")) {
+    let erase_allowed = receipt.erase_allowed;
+    let erase_after_unlink_consented = receipt.erase_after_unlink_consented;
+    let reachability = receipt.reachability.as_str();
+    if !receipt
+        .capabilities
+        .iter()
+        .any(|v| v == "remote-control/v1")
+    {
         return Err("capability_missing");
     }
 
@@ -2425,6 +2421,20 @@ mod tests {
             .unwrap()
         };
 
+        let signed = String::from_utf8(sign_receipt(&recv, &install)).unwrap();
+        let armed = r#""reachability":"armed""#;
+        assert!(signed.contains(armed));
+        for invalid in [
+            signed.replace(&format!("{armed},"), ""),
+            signed.replace(armed, r#""reachability":true"#),
+            signed.replace(armed, &format!("{armed},{armed}")),
+            signed.replace(armed, &format!(r#"{armed},"unexpected":true"#)),
+        ] {
+            assert_eq!(
+                confirm_recovery_receipt_json(&db, invalid.as_bytes(), t0).unwrap_err(),
+                "invalid_receipt"
+            );
+        }
         confirm_recovery_receipt_json(&db, &sign_receipt(&recv, &install), t0).unwrap();
         confirm_recovery_receipt_json(&db, &sign_receipt(&sibling_recv, &sibling_install), t0)
             .unwrap();
