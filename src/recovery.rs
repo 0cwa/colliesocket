@@ -1318,6 +1318,10 @@ pub fn enqueue_recovery_envelope(
     if target.scope == "erase_only" && cmd.action != Action::Erase {
         return Err("grant_is_erase_only");
     }
+    // The reconnect inbox accepts only explicitly non-expiring erase intents.
+    if target.subscription.is_none() && cmd.delivery_mode == DeliveryMode::BoundedTtl {
+        return Err("messaging_route_unavailable");
+    }
     if cmd.delivery_mode == DeliveryMode::UntilReconnect && !target.erase_after_unlink_consented {
         return Err("until_reconnect_requires_consent");
     }
@@ -1756,6 +1760,11 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
     };
 
     let Some(subscription) = target.subscription.as_ref() else {
+        // Unlink may have happened after a timed command was queued.
+        if claim.delivery_mode == DeliveryMode::BoundedTtl {
+            finish_recovery_claim(db_path, &claim, "failed", None, true, None, now())?;
+            return Err("messaging_route_unavailable");
+        }
         finish_recovery_claim(
             db_path,
             &claim,
@@ -2266,6 +2275,17 @@ mod tests {
         assert_eq!(
             enqueue_recovery_envelope(&db, &acct, &recv_erase, &lock_pay, t0).unwrap_err(),
             "grant_is_erase_only"
+        );
+
+        // A timed erase cannot use the independent reconnect inbox.
+        let timed = Command {
+            action: Action::Erase,
+            ..lock_cmd
+        };
+        let timed_pay = encode_payload(&sign_command(&seed, &timed).unwrap()).unwrap();
+        assert_eq!(
+            enqueue_recovery_envelope(&db, &acct, &recv_erase, &timed_pay, t0).unwrap_err(),
+            "messaging_route_unavailable"
         );
 
         let erase_cmd = Command::new_with_mode(

@@ -21,7 +21,7 @@ This contract defines a separate, domain-separated, owner-signed payload carried
 
 The ordinary v4 enrollment and pairing receipt keep exactly `["wake", "test", "status"]`. Advertise `remote-control/v1` only in the separate recovery receipt. During opt-in, bind it to a single confirmed, active v4 receiver and verify the controller and phone identities locally. A signature checked against a key supplied by the same receipt cannot establish the device's identity on its own.
 
-Use the messaging route for encrypted delivery only while that route is active. Never fan out, use a legacy or Molly-primary route, or substitute a chat message or ordinary wake. After unlink, only an independently enrolled phone can fetch a pending erase under the rules below.
+Use the messaging route for encrypted delivery only while that route is active. Never fan out, use a legacy or Molly-primary route, or substitute a chat message or ordinary wake. After unlink, only an independently enrolled phone can fetch an explicit `until_reconnect` erase. Reject new timed requests without a messaging route. Never convert a timed request into an indefinite authorization.
 
 ## Authorization & Key Custody
 
