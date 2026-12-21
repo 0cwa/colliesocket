@@ -659,6 +659,14 @@ impl PushStore {
                 params![co.uuid,receiver,serde_json::to_string(&subscription)?,subscription.subscription_epoch as i64,generation,update.digest.as_slice()],
             )?;
             delete_route_queue(&tx, &co.uuid, receiver)?;
+            crate::recovery::refresh_grant_binding_in_tx(
+                &tx,
+                &co.uuid,
+                receiver,
+                &generation,
+                subscription.subscription_epoch as i64,
+            )
+            .map_err(|_| StoreError::StateUnavailable)?;
         } else if update.subscription_epoch == subscription.subscription_epoch
             && last_digest.as_deref() == Some(update.digest.as_slice())
             && state == "active"

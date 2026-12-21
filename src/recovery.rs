@@ -755,6 +755,40 @@ pub fn device_check_pending(
     }
 }
 
+/// Updates `recovery_grants` binding atomically on **authenticated endpoint
+/// refresh only** (never on reimport). Only updates `linked`, non-revoked
+/// grants so unlinked or revoked grants never migrate to a replacement route.
+pub(crate) fn refresh_grant_binding_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    receiver_id: &str,
+    new_generation: &str,
+    new_epoch: i64,
+) -> Result<(), &'static str> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_grants'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    if exists.is_none() {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE recovery_grants
+         SET receiver_generation = ?3, subscription_epoch = ?4
+         WHERE account_id = ?1
+           AND receiver_id = ?2
+           AND link_state = 'linked'
+           AND revoked = 0",
+        params![account_id, receiver_id, new_generation, new_epoch],
+    )
+    .map_err(|_| "db_unavailable")?;
+    Ok(())
+}
+
 /// Transaction-internal unlink downgrade helper invoked directly by
 /// `PushStore::revoke_receiver` so ordinary route removal atomically
 /// downgrades consented erase-enabled grants without requiring a manual CLI call.
@@ -1041,20 +1075,25 @@ pub fn lookup_active_v4_receiver(
     }
 
     let controller_public_key = parse_pk(&pk_b64)?;
-    let (generation, subscription_epoch, subscription) = match row {
-        Some((gen, epoch, sub_json)) => {
-            let sub: Subscription =
-                serde_json::from_str(&sub_json).map_err(|_| "invalid_subscription")?;
-            (gen, epoch, Some(sub))
-        }
-        None if link_state == "unlinked"
-            && scope == "erase_only"
-            && erase_allowed == 1
-            && erase_after_unlink_consented == 1 =>
-        {
+    let (generation, subscription_epoch, subscription) = if link_state == "unlinked" {
+        if scope == "erase_only" && erase_allowed == 1 && erase_after_unlink_consented == 1 {
+            // An unlinked grant must never forward to a replacement active route.
             (grant_gen, grant_epoch, None)
+        } else {
+            return Err("recovery_not_confirmed");
         }
-        None => return Err("receiver_not_active_v4"),
+    } else {
+        match row {
+            Some((gen, epoch, sub_json)) => {
+                if gen != grant_gen || epoch != grant_epoch {
+                    return Err("receiver_generation_mismatch");
+                }
+                let sub: Subscription =
+                    serde_json::from_str(&sub_json).map_err(|_| "invalid_subscription")?;
+                (gen, epoch, Some(sub))
+            }
+            None => return Err("receiver_not_active_v4"),
+        }
     };
 
     Ok(RecoveryTarget {
@@ -1244,6 +1283,9 @@ pub fn enqueue_recovery_envelope(
     }
     if cmd.delivery_mode == DeliveryMode::UntilReconnect && !target.erase_after_unlink_consented {
         return Err("until_reconnect_requires_consent");
+    }
+    if cmd.delivery_mode == DeliveryMode::UntilReconnect && target.reachability != "armed" {
+        return Err("reachability_not_armed");
     }
 
     let command_id = format_uuidv4(&cmd.command_id);
@@ -2944,6 +2986,104 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rev2, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reimport_generation_mismatch_rejected_and_refresh_updates_binding() {
+        let (dir, db) = make_test_db("reimp");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (_ctrl_seed, ctrl_pk) = generate_keypair();
+        let (_dev_seed, dev_pk) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install,
+            1,
+            &b64url_encode(&ctrl_pk),
+            &b64url_encode(&dev_pk),
+            true,
+            true,
+            "armed",
+            t0,
+        )
+        .unwrap();
+
+        // Simulate reimport rotating generation/epoch WITHOUT authenticated refresh.
+        seed_active_v4_route(&db, &acct, &recv, "gen-reimport", 2);
+        assert_eq!(
+            lookup_active_v4_receiver(&db, &acct, &recv).unwrap_err(),
+            "receiver_generation_mismatch"
+        );
+
+        // Authenticated refresh atomically updates the binding for the linked grant.
+        let mut store = open_store(&db).unwrap();
+        let tx = store.connection_mut().transaction().unwrap();
+        refresh_grant_binding_in_tx(&tx, &acct, &recv, "gen-reimport", 2).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+        let target = lookup_active_v4_receiver(&db, &acct, &recv).unwrap();
+        assert_eq!(target.generation, "gen-reimport");
+        assert_eq!(target.subscription_epoch, 2);
+
+        // Unlinked grant never forwards to a replacement active route.
+        unlink_recovery_grant(&db, &acct, &recv, t0 + 1).unwrap();
+        seed_active_v4_route(&db, &acct, &recv, "gen-replacement", 3);
+        let unlinked_target = lookup_active_v4_receiver(&db, &acct, &recv).unwrap();
+        assert!(unlinked_target.subscription.is_none());
+        assert_eq!(unlinked_target.generation, "gen-reimport");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn until_reconnect_requires_armed_reachability() {
+        let (dir, db) = make_test_db("reach");
+        let acct = format_uuidv4(&random_uuidv4());
+        let recv = format_uuidv4(&random_uuidv4());
+        let install = format_uuidv4(&random_uuidv4());
+        let (ctrl_seed, ctrl_pk) = generate_keypair();
+        let (_dev_seed, dev_pk) = generate_keypair();
+        let t0 = now();
+
+        seed_active_v4_route(&db, &acct, &recv, "gen-1", 1);
+        confirm_recovery_grant(
+            &db,
+            &acct,
+            &recv,
+            "collieim-android-trailblazer",
+            &install,
+            1,
+            &b64url_encode(&ctrl_pk),
+            &b64url_encode(&dev_pk),
+            true,
+            true,
+            "unreachable",
+            t0,
+        )
+        .unwrap();
+        let erase_cmd = Command::new_with_mode(
+            Action::Erase,
+            DeliveryMode::UntilReconnect,
+            "collieim-android-trailblazer".to_owned(),
+            parse_uuidv4(&install).unwrap(),
+            1,
+            random_uuidv4(),
+            t0,
+            0,
+        )
+        .unwrap();
+        let pay = encode_payload(&sign_command(&ctrl_seed, &erase_cmd).unwrap()).unwrap();
+        assert_eq!(
+            enqueue_recovery_envelope(&db, &acct, &recv, &pay, t0).unwrap_err(),
+            "reachability_not_armed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
