@@ -485,7 +485,8 @@ impl PushStore {
         )? > 0;
         if changed {
             delete_route_queue(&tx, account, receiver)?;
-            let _ = crate::recovery::unlink_grant_in_tx(&tx, account, receiver, crate::push::now());
+            crate::recovery::unlink_grant_in_tx(&tx, account, receiver, crate::push::now())
+                .map_err(|_| StoreError::StateUnavailable)?;
         }
         tx.commit()?;
         Ok(changed)

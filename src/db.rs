@@ -139,9 +139,37 @@ impl MollySocketDb {
         co: &Connection,
         expected_generation: Option<&str>,
     ) -> Result<bool> {
-        Ok(self.db.lock().unwrap().execute(
+        let mut guard = self.db.lock().unwrap();
+        let tx = guard.transaction()?;
+        let changed = tx.execute(
             "UPDATE connections SET forbidden=1 WHERE uuid=?1 AND device_id=?2 AND password=?3 AND endpoint=?4 AND forbidden=0 AND COALESCE((SELECT generation FROM receiver_bridges WHERE account_id=?1),(SELECT generation FROM encrypted_subscription_generations WHERE account_id=?1)) IS ?5",
-            rusqlite::params![co.uuid,co.device_id,co.password,co.endpoint,expected_generation])?>0)
+            rusqlite::params![co.uuid,co.device_id,co.password,co.endpoint,expected_generation],
+        )? > 0;
+        if changed {
+            let has_table: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_grants'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if has_table.is_some() {
+                let mut stmt = tx.prepare(
+                    "SELECT receiver_id FROM recovery_grants WHERE account_id=?1 AND revoked=0",
+                )?;
+                let receivers: Vec<String> = stmt
+                    .query_map([&co.uuid], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let now_ts = crate::push::now();
+                for receiver_id in receivers {
+                    crate::recovery::unlink_grant_in_tx(&tx, &co.uuid, &receiver_id, now_ts)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn list(&self) -> Result<Vec<Connection>> {
