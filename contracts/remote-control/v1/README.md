@@ -19,11 +19,9 @@ This contract defines a separate, domain-separated, owner-signed payload carried
 
 ## Capability Negotiation & Routing
 
-- A receiver advertises support locally inside its verified enrollment receipt by including `"remote-control/v1"` in `capabilities` (alongside `["wake", "test", "status"]`).
-- A sender must only target a **single confirmed active `encrypted_v4` receiver** for the chosen `(account_id, receiver_id)`.
-- Never fan out across an account's receivers.
-- Never target legacy unkeyed routes, unconfirmed/stale/revoked routes, or Molly-primary routes.
-- Never fall back to a wake, status text, or chat message.
+The ordinary v4 enrollment and pairing receipt keep exactly `["wake", "test", "status"]`. Advertise `remote-control/v1` only in the separate recovery receipt. During opt-in, bind it to a single confirmed, active v4 receiver and verify the controller and phone identities locally. A signature checked against a key supplied by the same receipt cannot establish the device's identity on its own.
+
+Use the messaging route for encrypted delivery only while that route is active. Never fan out, use a legacy or Molly-primary route, or substitute a chat message or ordinary wake. After unlink, only an independently enrolled phone can fetch a pending erase under the rules below.
 
 ## Authorization & Key Custody
 
@@ -62,20 +60,33 @@ frame = transcript || ed25519_signature(64 bytes)
 
 Verification must use strict RFC 8032 Ed25519 verification against the enrolled 32-byte public key.
 
-## Validity & Delivery Window
+## Device receipts and reconnect requests
 
-- Ordinary wake/test/status events keep their existing 5-minute (`300` s) TTL unchanged.
-- `remote-control/v1` has its own bounded offline delivery window of at most **24 hours** (`86400` s).
-- The signed `expires_at` must be shown explicitly to the owner before confirmation and must never be extended by relays or retries.
-- Relays persist bounded pending delivery state (including the exact pre-authorized signed envelope, `attempts`, `next_attempt_at`, and lease token) so interrupted requests and transient push outages can make best-effort bounded retries of the **same signed intent** within its original deadline. Delivery is never guaranteed.
-- Terminal envelopes are cleared immediately, and terminal status metadata is pruned after a bounded retention period (30 days in the default relay implementation). For a reconnect command with no expiry, the relay retains only the random command ID after pruning so that replay cannot restore a cancelled or completed request.
-- On every dispatch attempt, recheck target routing (single confirmed active `encrypted_v4` receiver, unchanged generation/epoch, `connections.forbidden == 0`) and expiry (`now < expires_at`). Expire stale queued rows cleanly and clear stored envelopes once terminal.
-- Reject commands if:
-  - `issued_at > now + 60` (future skew tolerance: 60 seconds),
-  - `now >= expires_at` (expired),
-  - `expires_at <= issued_at` or `expires_at - issued_at > 86400`,
-  - `command_id` was already accepted (replay), or
-  - local monotonic clock high-water exceeds `now + 60` (clock rollback).
+The phone has its own signing key. The controller and relay receive only its public key. Use the three encoders in [the recovery crate](../../../crates/colliesocket-recovery/src/lib.rs) for the following Ed25519 transcripts. Each starts with the listed ASCII label padded on the right with zero bytes to 23 bytes, followed by one version byte `0x01`. Encode UUIDs as 16 raw bytes, generation as a big-endian u64, flags as one byte each (0 or 1), and text as a big-endian u16 byte length followed by UTF-8 bytes.
+
+| Operation | Label | Fields in signing order |
+|---|---|---|
+| Opt-in receipt | `COLLIESOCKET-RC-RCPT` | account UUID, receiver UUID, product text, installation UUID, enrollment generation, controller public key (32 bytes), erase permission, post-unlink consent, reachability text |
+| Check pending | `COLLIESOCKET-RC-CHEK` | account UUID, receiver UUID, installation UUID, enrollment generation, fresh 16-byte nonce |
+| Acknowledge | `COLLIESOCKET-RC-ACK` | command UUID, installation UUID, enrollment generation, outcome text |
+
+The relay's optional `recovery_port` listens on loopback. A deployment must provide the enrolled phone with a reachable HTTPS origin for the two device POST requests. Keep administration private. A listening port or a response for an unknown grant cannot establish that the phone can reconnect.
+
+- `/v1/recovery/check-pending` takes `account_id`, `receiver_id`, `installation_id`, `generation`, `nonce` and `device_signature`. A successful fetch leaves the intent pending. The phone must independently verify the owner signature, current grant, target, permissions and replay state before acting.
+- `/v1/recovery/ack` takes `command_id`, `installation_id`, `generation`, `outcome` and `device_signature`. The relay accepts `locked` for lock, `erased` for erase, and `rejected` or `failed` for either. An acknowledgment ends retrieval. Never acknowledge an erase as completed before clearing data.
+
+Use canonical unpadded base64url for signatures, public keys and nonces. The receipt calls the generation field `enrollment_generation`. Both POST bodies call it `generation`.
+
+## Validity and delivery
+
+| Mode | Authorization | Transport |
+|---|---|---|
+| `bounded_ttl` | Lock or erase for at most 24 hours. Require `issued_at < expires_at <= issued_at + 86400` and `now < expires_at`. | Retry the same signed intent within the original deadline. Recheck route, lease and remaining time before sending. |
+| `until_reconnect` | Erase only. Require `expires_at == 0` and explicit owner confirmation that no expiry applies. | A short-lived push can prompt retrieval. Provider acceptance, push failure and exhausted push retries must leave the intent retrievable while authorized. |
+
+For both modes reject an issue time more than 60 seconds in the future, clock rollback beyond 60 seconds from the recorded high-water mark, and commands already accepted by the phone. Ordinary wake, test and status events retain their 300-second limit. Delivery is best effort.
+
+Clear terminal envelopes immediately. After 30 days the relay can prune terminal metadata, retaining the random ID of each retired reconnect command to prevent replay.
 
 ## Unlink, Erase-Only Recovery, and `until_reconnect` Tradeoffs
 
@@ -89,17 +100,17 @@ Verification must use strict RFC 8032 Ed25519 verification against the enrolled 
 - **Relink / replacement / reinstall**: changes or clears `installation_id` or `enrollment_generation` so a pending erase can never act on a replacement installation.
 
 - **Endpoint refresh** (updating push URL, `p256dh`, `auth`, or `subscription_epoch` through the verified control channel without changing device identity or controller key): **preserves** the existing recovery grant and `enrollment_generation`. Route refresh must never grant or move authority to another installation or account.
-- **Owner key rotation** (replacing the controller Ed25519 verifying key), re-enrollment, disable/re-enable, restore, unlink, or account replacement: **invalidates** old grants immediately and strictly increments `enrollment_generation`.
+- **Owner key rotation** (replacing the controller Ed25519 verifying key), re-enrollment, disable/re-enable, restore, explicit recovery revocation, or account replacement: **invalidates** old grants immediately and strictly increments `enrollment_generation`.
 
-## Released Owner Flow vs. Offline Signing CLI
+## Local owner confirmation
 
-The released owner flow (trusted local desktop controller) requires:
+The trusted local controller requires the following checks.
 - A locally verified enrollment receipt advertising `"remote-control/v1"`.
 - Protected local key custody (never plaintext seeds in server state, logs, arguments, backups, or crash reports).
 - Fresh local authentication before signing.
-- An explicit preview showing exact target (product, installation, generation), action (`lock` or `erase`), and signed deadline (`expires_at`) before confirmation. For `erase`, a separate destructive confirmation naming the phone is mandatory.
+- An explicit preview showing exact target (product, installation, generation), action (`lock` or `erase`), and either the signed deadline or the explicit absence of expiry before confirmation. For `erase`, a separate destructive confirmation naming the phone is mandatory.
 
-The shipped `mollysocket` binary is relay-only (`recovery relay`, `recovery drain --once`, `recovery status`) and does not include any keygen or raw signing command. Owner signing belongs exclusively in the trusted local controller library/client.
+The shipped `mollysocket` binary is relay-only (grant management, relay, delivery, status, cancellation and device requests) and does not include any keygen or raw signing command. Owner signing belongs exclusively in the trusted local controller library/client.
 
 ## Delivery States
 
@@ -113,6 +124,8 @@ User-facing and API states distinguish:
 - `provider_rejected` — push provider returned `401` / `403`.
 - `gone` — push provider returned `404` / `410` (route marked stale).
 - `failed` — permanent delivery failure or malformed envelope.
+- `acked` — the relay verified a device response. Read `ack_outcome` to distinguish rejection or failure from a reported action. Wipe completion remains unverified.
+- `cancelled` — the relay stopped delivery. This cannot recall a command already received.
 - `unknown` — no record of `command_id` in the local store.
 
 Never claim successful erasure based on a push provider response or missing device.
