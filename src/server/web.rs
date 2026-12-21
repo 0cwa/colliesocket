@@ -94,7 +94,35 @@ fn ack_command(body: Json<AckBody>) -> (Status, Json<Value>) {
 }
 
 pub fn build_rocket() -> rocket::Rocket<rocket::Build> {
-    rocket::build().mount("/", routes![index, discover, check_pending, ack_command])
+    rocket::build().mount("/", routes![index, discover])
+}
+
+pub fn build_recovery_rocket() -> rocket::Rocket<rocket::Build> {
+    rocket::build().mount("/", routes![check_pending, ack_command])
+}
+
+/// Explicit opt-in loopback-only listener serving strictly the Ed25519
+/// device-authenticated recovery check/ack endpoints (no discovery, no admin,
+/// no readiness). Closed by default unless `recovery_port` / `MOLLY_RECOVERY_PORT`
+/// is explicitly configured.
+pub async fn launch_recovery() -> Result<(), &'static str> {
+    let Some(port) = config::get_recovery_port() else {
+        std::future::pending::<()>().await;
+        return Ok(());
+    };
+    if port == 0 {
+        return Err("invalid_recovery_port");
+    }
+    let figment = rocket::Config::figment()
+        .merge(("address", "127.0.0.1"))
+        .merge(("port", port))
+        .merge(("log_level", "off"));
+    build_recovery_rocket()
+        .configure(figment)
+        .launch()
+        .await
+        .map(|_| ())
+        .map_err(|_| "state_unavailable")
 }
 
 pub async fn launch() -> Result<(), &'static str> {
