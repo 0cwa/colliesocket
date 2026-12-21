@@ -395,3 +395,32 @@ redelivers it; the session's expiry bounds those retries.
   current Signal servers send it, with sender (another ACI, sealed sender,
   PNI, retired string field), intent, size and version rejections and the
   confirmation push.
+
+## Optional clipboard encoding for transport 2
+
+Pack can copy the current transport 2 offer as `collie-pair-2:` followed
+by canonical, unpadded base64url (RFC 4648 §5). This is a clipboard
+representation only. The CLI output, QR JSON and interface version stay
+unchanged. Older clients can scan the QR. Bare pairing offers and transport
+1 still use JSON. Treat the clipboard text as private and single-use.
+
+Read unsigned integers in big-endian order. Lengths count bytes. Fields
+appear in this order, without compression or trailing bytes.
+
+| Field | Encoding |
+| --- | --- |
+| Version | One byte, 2 |
+| Flags | One byte. Bit 0 selects `add_receiver` when set and `pair_bridge` otherwise. Bits 1 and 2 indicate provider origin and submit URL respectively. Bits 3–7 must be zero. |
+| Session ID | 16 raw UUID v4 bytes in network order |
+| Expiry | u64 epoch seconds, 1 through 9,007,199,254,740,991 |
+| VAPID public key | 65 bytes, uncompressed P-256 point |
+| Server public key | 32 bytes, X25519 u-coordinate in its original byte order |
+| Route | For `pair_bridge`, u8 length then 1–64 ASCII bytes of `signal_provisioning_uuid` matching `[A-Za-z0-9_=-]+`. For `add_receiver`, u32 `bridge_device_id` from 2 through 2,147,483,647, implying `signal_bridge_submit: true`. |
+| Host label | u8 length then 1–64 UTF-8 bytes |
+| Provider origin, if present | u16 length then 1–2,048 UTF-8 bytes |
+| Submit URL, if present | u16 length then 1–2,048 UTF-8 bytes, only for `pair_bridge` |
+
+Reject padding, noncanonical trailing bits and inputs longer than 4,096
+characters including the prefix. Reconstruct the transport 2 wrapper and
+pairing v1 offer, then apply the same validation, expiry and confirmation
+rules as for a scan.
