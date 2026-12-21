@@ -49,6 +49,7 @@ rusqlite = { version = "0.38.0", features = ["bundled"] }
 serde_json = "=1.0.151"
 libc = "0.2.180"
 colliesocket-push = { path = "crates/colliesocket-push" }
+colliesocket-recovery = { path = "crates/colliesocket-recovery" }
 rocket = { version = "0.5.1", features = ["json"]}
 rocket_prometheus = "0.10.1"
 trust-dns-resolver = { version = "0.23.2", features = ["tokio-runtime"]}

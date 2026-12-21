@@ -453,6 +453,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "colliesocket-recovery"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "ed25519-compact",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1941,6 +1951,7 @@ dependencies = [
  "clap",
  "collie-windows-private-files",
  "colliesocket-push",
+ "colliesocket-recovery",
  "directories",
  "env_logger",
  "eyre",

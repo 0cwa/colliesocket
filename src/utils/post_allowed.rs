@@ -64,14 +64,19 @@ impl Resolve for ResolveNothing {
 
 enum Payload {
     Encrypted(Vec<u8>),
+    RecoveryEncrypted(Vec<u8>),
     LegacyWake,
 }
 impl Payload {
     fn validate(&self, ttl: u32) -> Result<()> {
-        if !(1..=300).contains(&ttl) {
+        let max_ttl = match self {
+            Self::RecoveryEncrypted(_) => 86_400,
+            Self::Encrypted(_) | Self::LegacyWake => 300,
+        };
+        if !(1..=max_ttl).contains(&ttl) {
             return Err(eyre!(Error::InvalidTtl));
         }
-        if let Self::Encrypted(body) = self {
+        if let Self::Encrypted(body) | Self::RecoveryEncrypted(body) = self {
             if body.len() != 4096
                 || body[16..20] != 4096_u32.to_be_bytes()
                 || body[20] != 65
@@ -92,6 +97,21 @@ pub async fn post_encrypted_if(
     current: impl FnOnce() -> Result<bool, &'static str>,
 ) -> Result<Option<reqwest::Response>> {
     let payload = Payload::Encrypted(body);
+    payload.validate(ttl)?;
+    post_configured(url, payload, ttl, current).await
+}
+
+/// Dispatch an already-encrypted remote-control/v1 frame over the same padded
+/// RFC 8291 transport with its bounded offline window (at most 24 hours).
+/// Ordinary wakes remain strictly limited to 300 seconds.
+/// A provider response is never proof of device receipt or execution.
+pub async fn post_recovery_encrypted_if(
+    url: Url,
+    body: Vec<u8>,
+    ttl: u32,
+    current: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<Option<reqwest::Response>> {
+    let payload = Payload::RecoveryEncrypted(body);
     payload.validate(ttl)?;
     post_configured(url, payload, ttl, current).await
 }
@@ -227,7 +247,7 @@ async fn post_with_guard(
         .header("TTL", ttl)
         .header("Urgency", "normal");
     request = match payload {
-        Payload::Encrypted(body) => request
+        Payload::Encrypted(body) | Payload::RecoveryEncrypted(body) => request
             .header("Content-Type", "application/octet-stream")
             .header("Content-Encoding", "aes128gcm")
             .body(body),
