@@ -146,14 +146,12 @@ impl MollySocketDb {
             rusqlite::params![co.uuid,co.device_id,co.password,co.endpoint,expected_generation],
         )? > 0;
         if changed {
-            let has_table: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_grants'",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok();
-            if has_table.is_some() {
+            let has_table: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_grants')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_table {
                 let mut stmt = tx.prepare(
                     "SELECT receiver_id FROM recovery_grants WHERE account_id=?1 AND revoked=0",
                 )?;
@@ -251,10 +249,40 @@ mod tests {
             old.endpoint.clone(),
         );
         db.add_legacy(&new).unwrap();
+        {
+            let conn = db.db.lock().unwrap();
+            conn.execute_batch(crate::recovery::RECOVERY_TABLE_SCHEMA)
+                .unwrap();
+            for (receiver, consent) in [("keep", true), ("drop", false)] {
+                conn.execute(
+                    "INSERT INTO recovery_grants
+                     (account_id,receiver_id,receiver_generation,subscription_epoch,product,
+                      installation_id,enrollment_generation,controller_public_key,erase_allowed,
+                      erase_after_unlink_consented,confirmed_at)
+                     VALUES (?1,?2,'generation',1,'test',?2,1,'synthetic',1,?3,1)",
+                    rusqlite::params![new.uuid, receiver, consent],
+                )
+                .unwrap();
+            }
+        }
+        let grant = |receiver: &str| -> (String, String, bool) {
+            db.db.lock().unwrap().query_row(
+                "SELECT link_state, scope, revoked FROM recovery_grants WHERE account_id=?1 AND receiver_id=?2",
+                rusqlite::params![new.uuid, receiver],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            ).unwrap()
+        };
         assert!(!db.forbid_if_current(&old, None).unwrap());
+        assert_eq!(grant("keep").0, "linked");
+        assert!(!grant("drop").2);
         assert!(!db.get(&old.uuid).unwrap().forbidden);
         assert!(db.forbid_if_current(&new, None).unwrap());
         assert!(db.get(&new.uuid).unwrap().forbidden);
+        assert_eq!(
+            grant("keep"),
+            ("unlinked".into(), "erase_only".into(), false)
+        );
+        assert!(grant("drop").2);
         drop(db);
         std::fs::remove_dir_all(directory).unwrap();
     }
