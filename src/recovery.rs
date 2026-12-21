@@ -666,6 +666,18 @@ pub fn device_check_pending(
         encode_check_transcript(&acct_b, &recv_b, &inst_b, enrollment_generation, &nonce);
     verify_bytes(&dev_pk, &check_transcript, &sig).map_err(|_| "invalid_device_signature")?;
 
+    // Actual authenticated round trip from the enrolled phone promotes reachability to 'armed'.
+    conn.execute(
+        "UPDATE recovery_grants
+         SET reachability = 'armed'
+         WHERE account_id = ?1
+           AND receiver_id = ?2
+           AND revoked = 0
+           AND reachability != 'armed'",
+        params![account_id, receiver_id],
+    )
+    .map_err(|_| "db_unavailable")?;
+
     let row: Option<(String, String, String)> = conn
         .query_row(
             "SELECT command_id, action, envelope_json
@@ -695,11 +707,13 @@ pub fn device_check_pending(
                 "action": action,
                 "delivery_mode": "until_reconnect",
                 "envelope": envelope,
+                "reachability": "armed",
                 "messaging_access_restored": false,
             }))
         }
         None => Ok(json!({
             "pending": false,
+            "reachability": "armed",
             "messaging_access_restored": false,
         })),
     }
@@ -896,7 +910,10 @@ pub fn device_ack_command(
     device_signature_b64: &str,
     current_time: i64,
 ) -> Result<Value, &'static str> {
-    if !matches!(outcome, "erased" | "locked" | "rejected" | "failed") {
+    if !matches!(
+        outcome,
+        "accepted" | "erased" | "locked" | "rejected" | "failed"
+    ) {
         return Err("invalid_ack_outcome");
     }
     let cmd_b = parse_uuidv4(command_id).map_err(|e| e.code())?;
@@ -920,8 +937,8 @@ pub fn device_ack_command(
         return Err("command_already_terminal");
     }
     let valid_for_action = match cmd_action.as_str() {
-        "erase" => matches!(outcome, "erased" | "rejected" | "failed"),
-        "lock" => matches!(outcome, "locked" | "rejected" | "failed"),
+        "erase" => matches!(outcome, "accepted" | "erased" | "rejected" | "failed"),
+        "lock" => matches!(outcome, "accepted" | "locked" | "rejected" | "failed"),
         _ => false,
     };
     if !valid_for_action {
