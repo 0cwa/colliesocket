@@ -320,6 +320,8 @@ pub(super) fn install(
          import_seq=excluded.import_seq, generation=excluded.generation,last_control_digest=NULL,control_status_at=NULL",
         params![account,receiver,enrollment.label,enrollment.subscription.instance,epoch as i64,json,enrollment.control_key,enrollment.request_id,enrollment.import_seq as i64,generation],
     )?;
+    crate::recovery::retire_grant_on_reimport_in_tx(tx, account, receiver, now)
+        .map_err(|_| StoreError::StateUnavailable)?;
     let fingerprint = openssl::sha::sha256(&key_bytes(&enrollment.control_key, 32)?);
     tx.execute(
         "INSERT INTO receiver_enrollment_requests VALUES(?1,?2,?3,?4,?5,?6,?7)",

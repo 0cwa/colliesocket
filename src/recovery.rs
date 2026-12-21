@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS recovery_commands(
         'failed'
     )),
     http_status INTEGER,
+    ack_outcome TEXT,
     updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS recovery_retired_ids(
@@ -161,6 +162,7 @@ fn verify_recovery_schema(conn: &rusqlite::Connection) -> Result<(), &'static st
         || !has_column(conn, "recovery_grants", "revoked")?
         || !has_column(conn, "recovery_commands", "grant_revision")?
         || !has_column(conn, "recovery_commands", "delivery_mode")?
+        || !has_column(conn, "recovery_commands", "ack_outcome")?
     {
         return Err("incompatible_recovery_schema");
     }
@@ -264,11 +266,13 @@ pub fn confirm_recovery_grant(
         String,
         String,
         i64,
+        String,
     )> = tx
         .query_row(
             "SELECT enrollment_generation, controller_public_key, device_public_key,
                     installation_id, product, erase_allowed, erase_after_unlink_consented,
-                    grant_revision, revoked, link_state, receiver_generation, subscription_epoch
+                    grant_revision, revoked, link_state, receiver_generation, subscription_epoch,
+                    reachability
              FROM recovery_grants
              WHERE account_id = ?1 AND receiver_id = ?2",
             params![account_id, receiver_id],
@@ -286,6 +290,7 @@ pub fn confirm_recovery_grant(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
                 ))
             },
         )
@@ -306,6 +311,7 @@ pub fn confirm_recovery_grant(
             prev_link_state,
             prev_receiver_gen,
             prev_epoch,
+            prev_reachability,
         )) => {
             if prev_revoked == 1 && enrollment_generation <= prev_gen {
                 return Err("grant_revoked_replay_rejected");
@@ -327,6 +333,7 @@ pub fn confirm_recovery_grant(
                 || prev_product != product
                 || prev_erase != i64::from(erase_allowed)
                 || prev_post_unlink != i64::from(erase_after_unlink_consented)
+                || prev_reachability != reachability
                 || prev_revoked == 1;
             if identity_or_consent_changed || enrollment_generation > prev_gen {
                 if enrollment_generation <= prev_gen {
@@ -805,6 +812,42 @@ pub(crate) fn refresh_grant_binding_in_tx(
     Ok(())
 }
 
+/// Retires any prior recovery grant and invalidates pending commands atomically
+/// when a replacement receiver is imported for `(account_id, receiver_id)`.
+pub(crate) fn retire_grant_on_reimport_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    receiver_id: &str,
+    current_time: i64,
+) -> Result<(), &'static str> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_grants'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| "db_unavailable")?;
+    if exists.is_none() {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE recovery_grants
+         SET revoked = 1, grant_revision = grant_revision + 1
+         WHERE account_id = ?1 AND receiver_id = ?2 AND revoked = 0",
+        params![account_id, receiver_id],
+    )
+    .map_err(|_| "db_unavailable")?;
+    tx.execute(
+        "UPDATE recovery_commands
+         SET state = 'failed', envelope_json = NULL, lease_token = NULL, lease_until = NULL, updated_at = ?1
+         WHERE account_id = ?2 AND receiver_id = ?3 AND state IN ('queued', 'accepted_by_provider')",
+        params![current_time, account_id, receiver_id],
+    )
+    .map_err(|_| "db_unavailable")?;
+    Ok(())
+}
+
 /// Transaction-internal unlink downgrade helper invoked directly by
 /// `PushStore::revoke_receiver` so ordinary route removal atomically
 /// downgrades consented erase-enabled grants without requiring a manual CLI call.
@@ -893,19 +936,27 @@ pub fn device_ack_command(
 
     let store = open_store(db_path)?;
     let conn = store.connection();
-    let row: Option<(String, String, i64, String)> = conn
+    let row: Option<(String, String, i64, String, String)> = conn
         .query_row(
-            "SELECT account_id, receiver_id, grant_revision, state FROM recovery_commands WHERE command_id = ?1",
+            "SELECT account_id, receiver_id, grant_revision, state, action FROM recovery_commands WHERE command_id = ?1",
             params![command_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|_| "db_unavailable")?;
-    let Some((account_id, receiver_id, cmd_rev, cmd_state)) = row else {
+    let Some((account_id, receiver_id, cmd_rev, cmd_state, cmd_action)) = row else {
         return Err("command_not_found");
     };
     if !matches!(cmd_state.as_str(), "queued" | "accepted_by_provider") {
         return Err("command_already_terminal");
+    }
+    let valid_for_action = match cmd_action.as_str() {
+        "erase" => matches!(outcome, "erased" | "rejected" | "failed"),
+        "lock" => matches!(outcome, "locked" | "rejected" | "failed"),
+        _ => false,
+    };
+    if !valid_for_action {
+        return Err("ack_outcome_action_mismatch");
     }
     let grant: Option<(String, String, i64, i64, i64)> = conn
         .query_row(
@@ -934,12 +985,13 @@ pub fn device_ack_command(
         .execute(
             "UPDATE recovery_commands
              SET state = 'acked',
+                 ack_outcome = ?3,
                  envelope_json = NULL,
                  lease_token = NULL,
                  lease_until = NULL,
                  updated_at = ?1
              WHERE command_id = ?2 AND state IN ('queued', 'accepted_by_provider')",
-            params![current_time, command_id],
+            params![current_time, command_id, outcome],
         )
         .map_err(|_| "db_unavailable")?;
     if updated == 0 {
@@ -1578,6 +1630,7 @@ pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static 
     }
     let _ = expire_stale_recovery(db_path, now())?;
     let store = open_store(db_path)?;
+    #[allow(clippy::type_complexity)]
     let row: Option<(
         String,
         String,
@@ -1588,12 +1641,13 @@ pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static 
         u32,
         String,
         Option<i64>,
+        Option<String>,
         i64,
     )> = store
         .connection()
         .query_row(
             "SELECT account_id, receiver_id, action, delivery_mode, issued_at, expires_at,
-                    attempts, state, http_status, updated_at
+                    attempts, state, http_status, ack_outcome, updated_at
              FROM recovery_commands WHERE command_id = ?1",
             params![command_id],
             |row| {
@@ -1608,6 +1662,7 @@ pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static 
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
                 ))
             },
         )
@@ -1624,6 +1679,7 @@ pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static 
             attempts,
             state,
             http_status,
+            ack_outcome,
             updated_at,
         )) => {
             let mode = if mode_i64 == 1 {
@@ -1631,6 +1687,7 @@ pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static 
             } else {
                 "bounded_ttl"
             };
+            let receipt_verified = state == "acked";
             Ok(json!({
                 "command_id": command_id,
                 "account_id": account_id,
@@ -1642,8 +1699,10 @@ pub fn query_status(db_path: &Path, command_id: &str) -> Result<Value, &'static 
                 "attempts": attempts,
                 "state": state,
                 "http_status": http_status,
+                "ack_outcome": ack_outcome,
                 "updated_at": updated_at,
-                "device_receipt_verified": false,
+                "device_receipt_verified": receipt_verified,
+                "wipe_completion_verified": false,
             }))
         }
         None => Ok(json!({
@@ -1827,9 +1886,26 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
                         "device_receipt_verified": false,
                     }));
                 }
-                let terminal = if claim.delivery_mode == DeliveryMode::BoundedTtl
-                    && now() >= claim.expires_at
-                {
+                if claim.delivery_mode == DeliveryMode::UntilReconnect {
+                    finish_recovery_claim(
+                        db_path,
+                        &claim,
+                        "queued",
+                        Some(status),
+                        false,
+                        Some(now().saturating_add(MAX_RECOVERY_BACKOFF_SECONDS)),
+                        now(),
+                    )?;
+                    return Ok(json!({
+                        "command_id": claim.command_id,
+                        "state": "queued",
+                        "http_status": status,
+                        "delivery_mode": "until_reconnect",
+                        "wake_hint_state": "exhausted",
+                        "device_receipt_verified": false,
+                    }));
+                }
+                let terminal = if now() >= claim.expires_at {
                     "expired"
                 } else {
                     "failed"
@@ -1884,7 +1960,26 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
             }))
         }
         Ok(None) => {
-            if claim.delivery_mode == DeliveryMode::BoundedTtl && now() >= claim.expires_at {
+            if claim.delivery_mode == DeliveryMode::UntilReconnect {
+                // Route/link changed between lookup and final guard; preserve durable intent.
+                finish_recovery_claim(
+                    db_path,
+                    &claim,
+                    "queued",
+                    None,
+                    false,
+                    Some(now().saturating_add(MAX_RECOVERY_BACKOFF_SECONDS)),
+                    now(),
+                )?;
+                return Ok(json!({
+                    "command_id": claim.command_id,
+                    "state": "queued",
+                    "delivery_mode": "until_reconnect",
+                    "wake_hint_state": "deferred",
+                    "device_receipt_verified": false,
+                }));
+            }
+            if now() >= claim.expires_at {
                 finish_recovery_claim(db_path, &claim, "expired", None, true, None, now())?;
                 return Ok(json!({
                     "command_id": claim.command_id,
@@ -1931,6 +2026,24 @@ async fn dispatch_claim(db_path: &Path, claim: ClaimedRecovery) -> Result<Value,
                     "attempts": claim.attempts,
                     "next_attempt_at": retry_at,
                     "expires_at": claim.expires_at,
+                    "device_receipt_verified": false,
+                }));
+            }
+            if claim.delivery_mode == DeliveryMode::UntilReconnect {
+                finish_recovery_claim(
+                    db_path,
+                    &claim,
+                    "queued",
+                    None,
+                    false,
+                    Some(now().saturating_add(MAX_RECOVERY_BACKOFF_SECONDS)),
+                    now(),
+                )?;
+                return Ok(json!({
+                    "command_id": claim.command_id,
+                    "state": "queued",
+                    "delivery_mode": "until_reconnect",
+                    "wake_hint_state": "transport_error",
                     "device_receipt_verified": false,
                 }));
             }
