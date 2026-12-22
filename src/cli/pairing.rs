@@ -1,5 +1,6 @@
-use crate::{enrollment, pairing, pairing_transport};
+use crate::{compact_offer, enrollment, pairing, pairing_transport, push, qrcode};
 use clap::{Args, Subcommand, ValueEnum};
+use serde_json::Value;
 use std::{io::Write, path::PathBuf};
 use tokio::io::AsyncReadExt;
 
@@ -24,7 +25,7 @@ pub(crate) enum PairingCommand {
         intent: PairingIntent,
         #[arg(long)]
         account_id: Option<String>,
-        /// Also render the public offer as a terminal QR on stderr.
+        /// Also show the pairing code on stderr, as a QR code and text to copy.
         #[arg(long)]
         qr: bool,
     },
@@ -60,6 +61,9 @@ pub(crate) struct ListenSignalArgs {
     /// Also cancel the session when standard input reaches end of file.
     #[arg(long)]
     cancel_on_stdin_close: bool,
+    /// Also show each pairing code on stderr, as a QR code and text to copy.
+    #[arg(long)]
+    qr: bool,
 }
 
 impl From<PairingIntent> for pairing::Intent {
@@ -67,6 +71,88 @@ impl From<PairingIntent> for pairing::Intent {
         match intent {
             PairingIntent::PairBridge => pairing::Intent::PairBridge,
             PairingIntent::AddReceiver => pairing::Intent::AddReceiver,
+        }
+    }
+}
+
+/// Show a pairing code on standard error for someone at the terminal: the text
+/// to copy, then the QR code. Standard output is left to programs.
+fn show_code(heading: &str, expires_at: i64, payload: &str) {
+    let compact = compact_offer::encode(payload);
+    // The short form also makes a smaller code, for narrow terminals.
+    let mut texts = vec![payload];
+    texts.extend(compact.as_deref());
+    let copy = compact.as_deref().unwrap_or(payload);
+    let picture = qrcode::printable_qr(&texts, &qrcode::Terminal::stderr(), "the text above");
+    let seconds = expires_at.saturating_sub(push::now()).max(0);
+    let _ = write!(
+        std::io::stderr(),
+        "\n{heading}\nPrivate and single-use. Expires in {seconds} seconds.\n\
+         Copy into Collie IM:\n{copy}\n\n{picture}"
+    );
+}
+
+fn note(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// What `--qr` adds to a `listen-signal` run.
+#[derive(Default)]
+struct Shown {
+    /// The latest offer's `offer_json` and `expires_at`.
+    offer: Option<(String, i64)>,
+}
+
+impl Shown {
+    fn event(&mut self, event: &Value) {
+        match event["event"].as_str() {
+            Some("offer") => {
+                let (Some(payload), Some(offer_json), Some(expires_at)) = (
+                    event["qr_payload"].as_str(),
+                    event["offer_json"].as_str(),
+                    event["expires_at"].as_i64(),
+                ) else {
+                    return;
+                };
+                let heading = if self.offer.is_none() {
+                    "Scan this code in Collie IM."
+                } else {
+                    "NEW CODE: Signal's address changed. Scan only this one, not a code above."
+                };
+                show_code(heading, expires_at, payload);
+                self.offer = Some((offer_json.to_owned(), expires_at));
+            }
+            Some("rejected") => note(&format!(
+                "CollieSocket rejected a pairing request ({}). The pairing is still open.",
+                event["error"].as_str().unwrap_or("invalid_request")
+            )),
+            _ => (),
+        }
+    }
+
+    /// Offer the way that does not need Signal when Signal fails.
+    fn result(&self, result: &Value) {
+        if !matches!(
+            result["error"].as_str(),
+            Some("signal_unavailable" | "signal_protocol_error")
+        ) {
+            return;
+        }
+        let active = result["session_id"].as_str().is_some_and(|id| {
+            pairing::status(id, false).is_ok_and(|status| status["state"] == "active")
+        });
+        match &self.offer {
+            // Only pair_bridge talks to Signal here, and it takes a bare offer.
+            Some((offer_json, expires_at)) if active => show_code(
+                "Signal delivery stopped. This code still works: in Collie IM choose \
+                 Share pairing request, then give that text to `pairing submit --stdin`.",
+                *expires_at,
+                offer_json,
+            ),
+            _ => note(
+                "No code: Signal could not be reached. `pairing create --qr` makes one \
+                 that works with `pairing submit`.",
+            ),
         }
     }
 }
@@ -121,13 +207,22 @@ pub(super) async fn listen_signal(args: &ListenSignalArgs) -> ! {
         ttl: args.ttl_seconds,
         account: args.account_id.as_deref(),
     };
+    let mut shown = Shown::default();
     let result = pairing_transport::listen(
         options,
-        &mut |event| print_line(&event),
+        &mut |event| {
+            print_line(&event);
+            if args.qr {
+                shown.event(&event);
+            }
+        },
         cancelled(args.cancel_on_stdin_close),
     )
     .await;
     print_line(&result);
+    if args.qr {
+        shown.result(&result);
+    }
     std::process::exit(if result["ok"] == true { 0 } else { 1 });
 }
 
@@ -141,7 +236,7 @@ pub(super) async fn run(command: &PairingCommand) -> Result<serde_json::Value, e
             account_id,
             qr,
         } => {
-            let offer = pairing::create(
+            let (offer, bridge) = pairing::create_with_bridge(
                 (*intent).into(),
                 host_label,
                 provider_origin.as_deref(),
@@ -150,13 +245,23 @@ pub(super) async fn run(command: &PairingCommand) -> Result<serde_json::Value, e
             )?;
             let offer =
                 serde_json::to_value(offer).map_err(|_| enrollment::Error("state_unavailable"))?;
-            if *qr {
-                eprint!(
-                    "{}",
-                    crate::qrcode::text_to_printable_qr(&offer.to_string())
-                );
+            if !*qr {
+                return Ok(offer);
             }
-            Ok(offer)
+            // The JSON goes first so that the code ends up at the bottom.
+            print_line(&offer);
+            let offer_json = offer.to_string();
+            let payload = match bridge {
+                Some(device) => pairing_transport::offline_bridge_payload(device, &offer_json),
+                None => offer_json,
+            };
+            show_code(
+                "Scan this code in Collie IM, choose Share pairing request, then give that \
+                 text to `pairing submit --stdin`.",
+                offer["expires_at"].as_i64().unwrap_or_default(),
+                &payload,
+            );
+            std::process::exit(0)
         }
         PairingCommand::Status { session_id } => pairing::status(session_id, false),
         PairingCommand::Cancel { session_id } => pairing::status(session_id, true),
@@ -200,6 +305,7 @@ mod tests {
         assert_eq!(args.provider_origin, None);
         assert_eq!(args.account_id, None);
         assert!(!args.cancel_on_stdin_close);
+        assert!(!args.qr);
     }
 
     #[test]
@@ -216,6 +322,7 @@ mod tests {
             "--ttl-seconds",
             "120",
             "--cancel-on-stdin-close",
+            "--qr",
         ])
         .unwrap();
         assert!(matches!(args.intent, PairingIntent::AddReceiver));
@@ -229,6 +336,7 @@ mod tests {
         );
         assert_eq!(args.ttl_seconds, 120);
         assert!(args.cancel_on_stdin_close);
+        assert!(args.qr);
     }
 
     #[test]

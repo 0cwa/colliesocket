@@ -1,5 +1,6 @@
 use crate::{qrcode, vapid};
 use clap::Subcommand;
+use url::Url;
 
 #[derive(Subcommand)]
 pub enum QrcodeCommand {
@@ -24,12 +25,7 @@ pub fn qrcode(command: &QrcodeCommand) {
         let Ok(url) = qrcode::gen_url_airgapped() else {
             return crate::cli::print_result(Err("invalid_vapid_key"));
         };
-        println!(
-            "{}\n{}\n{}",
-            qrcode::INTRO,
-            url,
-            qrcode::url_to_printable_qr(&url)
-        );
+        println!("{}\n{}\n{}", qrcode::INTRO, url, picture(&url));
         return;
     }
     if matches!(command, QrcodeCommand::Url { .. }) || !crate::config::legacy_wake_enabled() {
@@ -47,6 +43,9 @@ pub fn qrcode(command: &QrcodeCommand) {
         }
     }
     let url = url.unwrap();
-    let qr_code = qrcode::url_to_printable_qr(&url);
-    println!("{}\n{}", qrcode::INTRO, qr_code)
+    println!("{}\n{}", qrcode::INTRO, picture(&url))
+}
+
+fn picture(url: &Url) -> String {
+    qrcode::printable_qr(&[url.as_str()], &qrcode::Terminal::stdout(), "the link")
 }
