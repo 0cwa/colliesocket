@@ -12,6 +12,7 @@ mod pairing;
 mod push;
 mod qrcode;
 mod recovery;
+mod remote;
 mod server;
 mod test;
 mod vapid;
@@ -58,6 +59,11 @@ enum Command {
     Recovery {
         #[command(subcommand)]
         command: recovery::RecoveryCommand,
+    },
+    /// Lock or erase paired phones. Works without a linked Signal account.
+    Remote {
+        #[command(subcommand)]
+        command: remote::RemoteCommand,
     },
     /// Apply transactional schema migrations.
     Migrate {},
@@ -217,6 +223,7 @@ pub async fn cli() {
         Command::Pairing { command } => print_result(pairing::run(command).await.map_err(|e| e.0)),
         Command::Push { command } => print_result(push::run(command).await),
         Command::Recovery { command } => print_result(recovery::run(command).await),
+        Command::Remote { command } => print_result(remote::run(command).await),
         Command::Migrate {} => print_result(
             crate::push_store::PushStore::open(config::get_db())
                 .map(|_| serde_json::json!({"schema_version":crate::push_store::SCHEMA_VERSION}))

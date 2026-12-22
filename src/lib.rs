@@ -17,6 +17,7 @@ mod push_store;
 mod qrcode;
 mod receiver_enrollment;
 mod recovery;
+mod remote_erase;
 mod server;
 mod utils;
 mod vapid;

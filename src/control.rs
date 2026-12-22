@@ -7,6 +7,9 @@ use openssl::symm::{decrypt_aead, Cipher};
 use serde::Deserialize;
 
 pub const MAGIC: &[u8; 17] = b"COLLIESOCKET-CTRL";
+/// Carries a phone's `remote-control/v2` offer, sealed with a receiver's key.
+pub const REMOTE_OFFER_MAGIC: &[u8; 17] = b"COLLIESOCKET-RCTL";
+const REMOTE_OFFER_HEADER_BYTES: usize = 54;
 const HEADER_BYTES: usize = 46;
 #[cfg(test)]
 const NONCE_END: usize = HEADER_BYTES + 12;
@@ -32,6 +35,10 @@ pub struct AuthenticatedUpdate {
 
 pub fn is_candidate(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
+}
+
+pub fn is_remote_offer(bytes: &[u8]) -> bool {
+    bytes.starts_with(REMOTE_OFFER_MAGIC)
 }
 
 fn account_bytes(account: &str) -> Option<[u8; 16]> {
@@ -62,7 +69,10 @@ pub fn receiver_id(bytes: &[u8]) -> Option<String> {
     if !is_candidate(bytes) || bytes.get(17) != Some(&4) {
         return None;
     }
-    let raw = bytes.get(38..54)?;
+    receiver_at(bytes.get(38..54)?)
+}
+
+fn receiver_at(raw: &[u8]) -> Option<String> {
     let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
     let id = format!(
         "{}-{}-{}-{}-{}",
@@ -131,6 +141,46 @@ pub fn decrypt_for_receiver(
     })
 }
 
+/// The clear receiver ID of an offer frame, used only to look up its key.
+pub fn remote_offer_receiver(bytes: &[u8]) -> Option<String> {
+    if !is_remote_offer(bytes) || bytes.get(17) != Some(&2) {
+        return None;
+    }
+    receiver_at(bytes.get(38..54)?)
+}
+
+/// Header: magic, version 2, account, bridge device, receiver. The header is
+/// authenticated, and every rejection looks the same. Opening a frame does not
+/// make the offer trusted: it must also carry the phone's own signature.
+pub fn decrypt_remote_offer(
+    bytes: &[u8],
+    account: &str,
+    device: u32,
+    receiver: &str,
+    control_key: &str,
+) -> Option<Vec<u8>> {
+    let nonce_end = REMOTE_OFFER_HEADER_BYTES + 12;
+    if !(nonce_end + TAG_BYTES + 1..=nonce_end + MAX_PLAINTEXT_BYTES + TAG_BYTES)
+        .contains(&bytes.len())
+        || remote_offer_receiver(bytes).as_deref() != Some(receiver)
+        || bytes[18..34] != account_bytes(account)?
+        || bytes[34..38] != device.to_be_bytes()
+    {
+        return None;
+    }
+    let key = crate::push_store::key_bytes(control_key, 32).ok()?;
+    let tag_start = bytes.len() - TAG_BYTES;
+    decrypt_aead(
+        Cipher::aes_256_gcm(),
+        &key,
+        Some(&bytes[REMOTE_OFFER_HEADER_BYTES..nonce_end]),
+        &bytes[..REMOTE_OFFER_HEADER_BYTES],
+        &bytes[nonce_end..tag_start],
+        &bytes[tag_start..],
+    )
+    .ok()
+}
+
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod tests {
     use super::*;
@@ -163,6 +213,56 @@ pub mod tests {
         header.extend_from_slice(&ciphertext);
         header.extend_from_slice(&tag);
         header
+    }
+
+    pub fn remote_offer_frame(
+        account: &str,
+        device: u32,
+        receiver: &str,
+        key: &[u8; 32],
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = REMOTE_OFFER_MAGIC.to_vec();
+        frame.push(2);
+        frame.extend_from_slice(&account_bytes(account).unwrap());
+        frame.extend_from_slice(&device.to_be_bytes());
+        frame.extend_from_slice(&account_bytes(receiver).unwrap());
+        let nonce = [0x24; 12];
+        let mut tag = [0; TAG_BYTES];
+        let sealed = encrypt_aead(
+            Cipher::aes_256_gcm(),
+            key,
+            Some(&nonce),
+            &frame,
+            plaintext,
+            &mut tag,
+        )
+        .unwrap();
+        frame.extend_from_slice(&nonce);
+        frame.extend_from_slice(&sealed);
+        frame.extend_from_slice(&tag);
+        frame
+    }
+
+    #[test]
+    fn remote_offer_frame_authenticates_every_byte_and_its_address() {
+        let receiver = "11111111-2222-4333-8444-555555555555";
+        let key = URL_SAFE_NO_PAD.encode(KEY);
+        let frame = remote_offer_frame(ACCOUNT, 2, receiver, &KEY, b"{}");
+        let open = |bytes: &[u8]| decrypt_remote_offer(bytes, ACCOUNT, 2, receiver, &key);
+        assert_eq!(open(&frame).as_deref(), Some(b"{}".as_slice()));
+        assert!(!is_candidate(&frame));
+        assert!(decrypt(&frame, ACCOUNT, 2, &key).is_none());
+        assert!(decrypt_for_receiver(&frame, ACCOUNT, 2, Some(receiver), &key).is_none());
+        for offset in 0..frame.len() {
+            let mut changed = frame.clone();
+            changed[offset] ^= 1;
+            assert!(open(&changed).is_none(), "offset {offset}");
+            assert!(open(&frame[..offset]).is_none(), "length {offset}");
+        }
+        assert!(decrypt_remote_offer(&frame, ACCOUNT, 3, receiver, &key).is_none());
+        let big = vec![b' '; MAX_PLAINTEXT_BYTES + 1];
+        assert!(open(&remote_offer_frame(ACCOUNT, 2, receiver, &KEY, &big)).is_none());
     }
 
     #[test]
