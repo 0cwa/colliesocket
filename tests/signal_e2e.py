@@ -55,6 +55,21 @@ def event_key_id(enrollment):
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
+def pairing_account_tag(server_public_key, session_id, bridge_device_id, account_id):
+    """Independently compute the transport-3 add_receiver account_tag."""
+    key = base64.urlsafe_b64decode(server_public_key + "=" * (-len(server_public_key) % 4))
+    require(len(key) == 32, "server_public_key must be 32 bytes")
+    message = (
+        b"colliesocket-pairing-account-check-v1\x00"
+        + uuid.UUID(session_id).bytes
+        + bridge_device_id.to_bytes(4, "big")
+        + uuid.UUID(account_id).bytes
+    )
+    require(len(message) == 74, "account_tag message must be 74 bytes")
+    digest = hmac.new(key, message, hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
 class Listener:
     """One `pairing listen-signal` process; JSON-line events are read with deadlines."""
 
@@ -846,6 +861,39 @@ class SignalHarness(Harness):
 
         credentials = f"{ACCOUNT}.{self.enrollment['device_id']}:{PASSWORD}"
         listener = None
+        sent_control_frames = 0
+
+        def verify_and_send_bridge(signal, qr_payload, client_account_id, receiver_value):
+            nonlocal sent_control_frames
+            parsed = json.loads(qr_payload)
+            transport = parsed["collie_pairing_transport"]
+            offer_obj = parsed["offer"]
+            if transport == 3:
+                tag = parsed.get("account_tag", "")
+                raw_tag = base64.urlsafe_b64decode(tag + "=" * (-len(tag) % 4))
+                require(len(tag) == 22 and len(raw_tag) == 16 and encoded(raw_tag) == tag,
+                        "transport-3 add_receiver QR omitted a canonical 22-char account_tag")
+                expected_raw = base64.urlsafe_b64decode(
+                    pairing_account_tag(
+                        offer_obj["server_public_key"],
+                        offer_obj["session_id"],
+                        parsed["bridge_device_id"],
+                        client_account_id,
+                    ) + "=="
+                )
+                if not hmac.compare_digest(raw_tag, expected_raw):
+                    return "account_mismatch"
+            elif transport == 2:
+                require("account_tag" not in parsed, "legacy transport-2 QR unexpectedly included account_tag")
+            else:
+                raise CheckFailure(f"unexpected add_receiver transport {transport}")
+            client = X25519PrivateKey.generate()
+            request = pairing.seal_request(offer_obj, client, os.urandom(12), compact(receiver_value))
+            frame = PAIR_FRAME_PREFIX + compact(request)
+            sent_control_frames += 1
+            signal.wait_ack(signal.send_envelope(signal_envelope(content=frame, source_service_id=client_account_id)))
+            return None
+
         with FakeSignal(self.directory / "pairing-signal-tls", credentials) as signal:
             try:
                 self.start_signal_worker(signal, vapid_privkey=VAPID_PRIVATE)
@@ -859,15 +907,35 @@ class SignalHarness(Harness):
                 announced = listener.event("offer")
                 offer = json.loads(announced["offer_json"])
                 session = offer["session_id"]
+                expected_tag = pairing_account_tag(
+                    offer["server_public_key"], session, self.enrollment["device_id"], ACCOUNT
+                )
                 require(set(announced) == {"event", "intent", "session_id", "expires_at", "offer_json",
-                                           "bridge_device_id", "qr_payload"}
+                                           "bridge_device_id", "account_tag", "qr_payload"}
                         and announced["intent"] == "add_receiver" and announced["session_id"] == session
-                        and announced["bridge_device_id"] == self.enrollment["device_id"],
+                        and announced["bridge_device_id"] == self.enrollment["device_id"]
+                        and announced["account_tag"] == expected_tag,
                         "add_receiver offer event fields differ from the interface")
-                require(announced["qr_payload"] == '{"collie_pairing_transport":2,"bridge_device_id":'
-                        + str(self.enrollment["device_id"]) + ',"signal_bridge_submit":true,"offer":'
-                        + announced["offer_json"] + "}", "QR payload does not wrap the exact offer bytes")
-                self.mark("listen-signal reports the bridge device ID and a transport-2 bridge QR payload")
+                require(announced["qr_payload"] == '{"collie_pairing_transport":3,"bridge_device_id":'
+                        + str(self.enrollment["device_id"]) + ',"signal_bridge_submit":true,"account_tag":'
+                        + json.dumps(expected_tag) + ',"offer":'
+                        + announced["offer_json"] + "}", "QR payload does not match transport-3 interface")
+                require(ACCOUNT not in announced["qr_payload"].lower()
+                        and OTHER_ACCOUNT not in announced["qr_payload"].lower(),
+                        "transport-3 QR payload leaked raw account UUID")
+                self.mark("listen-signal reports bridge_device_id, account_tag, and a transport-3 QR payload without raw ACI")
+
+                # Case 1: Wrong account sharing bridge_device_id=2 rejects pre-send with zero Signal frames.
+                frames_before = sent_control_frames
+                require(verify_and_send_bridge(signal, announced["qr_payload"], OTHER_ACCOUNT, receiver)
+                        == "account_mismatch",
+                        "wrong account did not reject transport-3 account_tag mismatch")
+                require(sent_control_frames == frames_before,
+                        "account_tag mismatch sent a Signal control frame before rejecting")
+                self.require_no_push()
+                require(self.cli("pairing", "status", session, config=self.worker_config)["state"] == "active",
+                        "pre-send account_tag rejection changed the session")
+                self.mark("wrong account sharing bridge_device_id rejects account_tag mismatch before sending any Signal frame")
 
                 client = X25519PrivateKey.generate()
                 request = pairing.seal_request(offer, client, os.urandom(12), compact(receiver))
@@ -887,8 +955,11 @@ class SignalHarness(Harness):
                         "a rejected pairing frame changed the session")
                 self.mark("the bridge ignores pairing frames from another sender, sealed sender, the account's PNI or only the retired string source, pair_bridge requests, oversize and unknown versions, without a wake")
 
-                # Binary field 19 only, as current Signal-Server sends it.
-                signal.wait_ack(signal.send_envelope(signal_envelope(content=frame, source_service_id=ACCOUNT)))
+                # Case 2: Same account verifies account_tag, sends COLLIESOCKET-PAIR, and succeeds.
+                require(verify_and_send_bridge(signal, announced["qr_payload"], ACCOUNT, receiver) is None,
+                        "matching account unexpectedly failed account_tag verification")
+                require(sent_control_frames == frames_before + 1,
+                        "matching account did not send the COLLIESOCKET-PAIR frame")
                 require(listener.event("result") == {"event": "result", "ok": True, "session_id": session,
                                                      "intent": "add_receiver", "state": "consumed"},
                         "accepted bridge frame did not end the listener with success")
@@ -900,11 +971,137 @@ class SignalHarness(Harness):
                         and event["receiver_id"] == receiver["receiver_id"],
                         "bridge pairing did not confirm the new receiver")
                 self.require_no_push()
-                self.mark("a sealed add_receiver frame from the account's own ACI is imported before the ACK and confirmed by push")
+                self.mark("matching account verifies account_tag, sends COLLIESOCKET-PAIR, and is confirmed by push")
+
+                # Case 3: Legacy transport-2 add_receiver (without account_tag) still works end-to-end.
+                listener2 = Listener(self, self.worker_config, *arguments)
+                try:
+                    announced2 = listener2.event("offer")
+                    offer2 = json.loads(announced2["offer_json"])
+                    session2 = offer2["session_id"]
+                    legacy_qr = (
+                        '{"collie_pairing_transport":2,"bridge_device_id":'
+                        + str(self.enrollment["device_id"])
+                        + ',"signal_bridge_submit":true,"offer":'
+                        + announced2["offer_json"]
+                        + "}"
+                    )
+                    path2 = "/SYNTHETIC-SIGNAL-PAIRED-RECEIVER-LEGACY-T2"
+                    auth2 = bytes([93] * 16)
+                    receiver2 = json.loads((ROOT / "contracts/encrypted-push/v4/fixtures/receiver.json").read_text())
+                    receiver2.update(receiver_id=str(uuid.uuid4()), request_id=str(uuid.uuid4()),
+                                     control_key=encoded(bytes([94] * 32)), label="Legacy T2 phone",
+                                     device_id=self.enrollment["device_id"])
+                    receiver2["subscription"].update(endpoint=self.provider.origin + path2,
+                                                     p256dh=self.metadata["p256dh"], auth=encoded(auth2))
+                    require(verify_and_send_bridge(signal, legacy_qr, ACCOUNT, receiver2) is None,
+                            "legacy transport-2 add_receiver failed")
+                    require(listener2.event("result") == {"event": "result", "ok": True, "session_id": session2,
+                                                          "intent": "add_receiver", "state": "consumed"},
+                            "legacy transport-2 bridge frame did not end the listener with success")
+                    listener2.finish(0)
+                    received2, _, body2 = self.provider.take(timeout=5)
+                    require(received2 == path2, "legacy transport-2 confirmation went to the wrong endpoint")
+                    event2 = json.loads(self.checker.decrypt(body2, self.private, auth2))
+                    require(event2["version"] == 4 and event2["kind"] == "status"
+                            and event2.get("code") == "enrollment_imported"
+                            and event2["receiver_id"] == receiver2["receiver_id"],
+                            "legacy transport-2 bridge pairing did not confirm the new receiver")
+                    self.require_no_push()
+                    self.mark("legacy transport-2 add_receiver without account_tag remains interoperable end-to-end")
+                finally:
+                    listener2.close()
             finally:
                 if listener is not None:
                     listener.close()
                 self.stop_worker()
+
+        # Second synthetic account sharing the same bridge_device_id=2 produces a distinct account_tag
+        # and rejects the first account pre-send while succeeding for its own account.
+        other_dir = self.directory / "other-account-bridge"
+        other_dir.mkdir(mode=0o700)
+        other_harness = SignalHarness(other_dir, self.binary, self.provider, self.checker, self.metadata)
+        other_harness.stage = "two synthetic accounts sharing bridge_device_id=2"
+        other_enrollment = json.loads(
+            (ROOT / "contracts/encrypted-push/v3/fixtures/enrollment-keyed-v3.json").read_text()
+        )
+        other_enrollment.update(
+            account_id=OTHER_ACCOUNT,
+            device_id=self.enrollment["device_id"],
+            password=PASSWORD,
+            request_id=str(uuid.uuid4()),
+        )
+        other_enrollment["subscription"].update(
+            endpoint=self.provider.origin + ENDPOINT_PATH,
+            p256dh=self.metadata["p256dh"],
+            auth=self.metadata["auth"],
+        )
+        other_harness.import_value(other_enrollment)
+        other_credentials = f"{OTHER_ACCOUNT}.{self.enrollment['device_id']}:{PASSWORD}"
+        other_listener = None
+        try:
+            with FakeSignal(other_dir / "other-pairing-signal-tls", other_credentials) as other_signal:
+                try:
+                    other_harness.start_signal_worker(other_signal, vapid_privkey=VAPID_PRIVATE)
+                    other_signal.wait_connected()
+                    self.provider.take(timeout=5)
+                    deadline = time.monotonic() + 15
+                    while subprocess.run([str(self.binary), "--config", str(other_harness.worker_config), "ready"],
+                                         env=other_harness.env, cwd=other_dir, capture_output=True).returncode != 0:
+                        require(time.monotonic() < deadline, "Second account Signal worker did not become ready")
+                        time.sleep(0.2)
+                    other_listener = Listener(other_harness, other_harness.worker_config,
+                                              "--intent", "add_receiver", "--account-id", OTHER_ACCOUNT)
+                    other_announced = other_listener.event("offer")
+                    other_offer = json.loads(other_announced["offer_json"])
+                    other_session = other_offer["session_id"]
+                    require(other_announced["bridge_device_id"] == self.enrollment["device_id"] == 2,
+                            "second synthetic account did not share bridge_device_id=2")
+                    tag_other = pairing_account_tag(
+                        other_offer["server_public_key"], other_session, 2, OTHER_ACCOUNT
+                    )
+                    tag_first = pairing_account_tag(
+                        other_offer["server_public_key"], other_session, 2, ACCOUNT
+                    )
+                    require(other_announced["account_tag"] == tag_other and tag_other != tag_first,
+                            "two accounts sharing bridge_device_id=2 did not produce distinct account_tags")
+                    frames_before = sent_control_frames
+                    require(verify_and_send_bridge(other_signal, other_announced["qr_payload"], ACCOUNT, receiver)
+                            == "account_mismatch",
+                            "first account did not reject second account's transport-3 account_tag")
+                    require(sent_control_frames == frames_before,
+                            "wrong account sent a Signal frame against second account's offer")
+                    other_receiver = json.loads((ROOT / "contracts/encrypted-push/v4/fixtures/receiver.json").read_text())
+                    other_path = "/SYNTHETIC-OTHER-ACCOUNT-RECEIVER"
+                    other_auth = bytes([95] * 16)
+                    other_receiver.update(account_id=OTHER_ACCOUNT, receiver_id=str(uuid.uuid4()),
+                                          request_id=str(uuid.uuid4()),
+                                          control_key=encoded(bytes([96] * 32)), label="Other account phone",
+                                          device_id=2)
+                    other_receiver["subscription"].update(endpoint=self.provider.origin + other_path,
+                                                          p256dh=self.metadata["p256dh"], auth=encoded(other_auth))
+                    require(verify_and_send_bridge(other_signal, other_announced["qr_payload"], OTHER_ACCOUNT, other_receiver) is None,
+                            "second account failed its own transport-3 check")
+                    require(other_listener.event("result") == {"event": "result", "ok": True,
+                                                               "session_id": other_session,
+                                                               "intent": "add_receiver", "state": "consumed"},
+                            "second account bridge frame did not consume its session")
+                    other_listener.finish(0)
+                    received_other, _, body_other = self.provider.take(timeout=5)
+                    require(received_other == other_path, "second account confirmation went to wrong endpoint")
+                    event_other = json.loads(self.checker.decrypt(body_other, self.private, other_auth))
+                    require(event_other["version"] == 4 and event_other["kind"] == "status"
+                            and event_other.get("code") == "enrollment_imported"
+                            and event_other["receiver_id"] == other_receiver["receiver_id"],
+                            "second account bridge pairing did not confirm the new receiver")
+                    other_harness.require_no_push()
+                    self.mark("two accounts sharing bridge_device_id=2 produce distinct account_tags and isolate pre-send checks end-to-end")
+                finally:
+                    if other_listener is not None:
+                        other_listener.close()
+                    other_harness.stop_worker()
+        finally:
+            self.outputs.extend(other_harness.outputs)
         markers = [path, receiver["control_key"], encoded(auth)]
         require(all(marker.encode() not in output for marker in markers for output in self.outputs),
                 "bridge pairing output exposed a receiver endpoint or key")
