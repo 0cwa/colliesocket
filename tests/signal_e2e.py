@@ -30,6 +30,7 @@ from fake_signal import (
 from server_cli import (
     ACCOUNT, ENDPOINT_PATH, NOT_RUN, OTHER_ACCOUNT, PASSWORD, ROOT, CheckFailure, Harness, Provider,
     compact, encoded, fresh_port, private_file, require,
+    load_remote_contract,
 )
 
 PAIR_FRAME_PREFIX = b"COLLIESOCKET-PAIR\0\x01"
@@ -573,6 +574,43 @@ class SignalHarness(Harness):
                 "mixed registration exposed private material")
         self.mark("credential rotation, removal and trace redaction")
 
+    def remote_offer_over_signal(self, signal, revoked, receiver):
+        """The running worker pairs a phone from Signal and then needs only its own address."""
+        contract = load_remote_contract()
+        owner = contract.Owner(bytes([97] * 32))
+        path = "/SYNTHETIC-REMOTE-SIGNAL"
+        offer = self.remote_offer(contract, path, 1)
+
+        def deliver(value, sender, key):
+            frame = contract.sealed_offer(value, sender["device_id"], sender["receiver_id"],
+                                          self.checker.b64(key), os.urandom(12))
+            self.require_suppressed(signal, signal_envelope(content=frame, urgent=True))
+
+        def phones():
+            return self.cli("remote", "list", config=self.worker_config)["phones"]
+
+        deliver(offer, receiver, revoked["control_key"])
+        deliver(offer, revoked, revoked["control_key"])
+        other = self.remote_offer(contract, path, 1, account=OTHER_ACCOUNT)
+        frame = contract.sealed_offer({**other, "account_id": ACCOUNT}, receiver["device_id"],
+                                      receiver["receiver_id"], self.checker.b64(receiver["control_key"]), os.urandom(12))
+        self.require_suppressed(signal, signal_envelope(content=frame, urgent=True))
+        require(phones() == [], "an offer with the wrong key, a revoked receiver or a changed account was stored")
+        deliver(offer, receiver, receiver["control_key"])
+        require([phone["state"] for phone in phones()] == ["waiting"], "the Signal offer is not waiting for the owner")
+        target = ("--installation-id", offer["installation_id"])
+        self.cli("remote", "approve", *target, "--fingerprint", phones()[0]["fingerprint"], config=self.worker_config)
+        require(b"confirmed_sequence" in self.capture_remote(path)[1], "the worker did not confirm the pairing")
+        now = int(time.time())
+        command_id, erase = owner.command(offer, "erase", now)
+        self.cli("remote", "send", *target, "--stdin", data=encoded(erase).encode(), config=self.worker_config)
+        received = contract.Phone(offer).receive(self.capture_remote(path)[1], now)
+        require(received == {"action": "erase", "command_id": command_id}, "the phone refused the erase")
+        self.cli("remote", "remove", *target, config=self.worker_config)
+        require(all(marker.encode() not in output for marker in (path, offer["pairing_secret"]) for output in self.outputs),
+                "remote pairing over Signal logged an address or secret")
+        self.mark("a sealed Signal offer pairs a phone without waking it; forged offers are ignored and the worker confirms and erases")
+
     def receiver_control_and_wake(self):
         from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -653,6 +691,7 @@ class SignalHarness(Harness):
                 capture({ENDPOINT_PATH: legacy_target, path_b: b_target}, "wake")
                 self.require_no_push()
                 self.mark("revoked control over Signal creates no wake or confirmation; legacy primary and remaining receiver keep delivering")
+                self.remote_offer_over_signal(signal, a, b)
             finally:
                 self.stop_worker()
         markers = [path_a, path_b, rotated_path, a["control_key"], b["control_key"], encoded(rotated_auth)]
