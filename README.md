@@ -17,6 +17,18 @@ cargo clippy --locked --all-targets --no-deps -- -D clippy::correctness -D clipp
 
 The [image guide](docs/IMAGE.md) explains how to build and smoke-test a local candidate using [Containerfile.colliesocket](Containerfile.colliesocket). Prebuilt `0cwa` GHCR images are not published yet. The root [docker-compose.yml](docker-compose.yml) uses the upstream MollySocket image; it is not the CollieSocket stack.
 
+## Pair from a terminal
+
+Collie Pack is not needed to pair a phone. Add `--qr` and CollieSocket prints the code and the text to copy on standard error, while standard output stays the same JSON:
+
+```sh
+mollysocket -c CONFIG pairing listen-signal --host-label "Home bridge" --qr
+mollysocket -c CONFIG pairing listen-signal --host-label "Home bridge" --qr \
+  --intent add_receiver --account-id ACI
+```
+
+`enrollment status` shows the account ID. Without Signal, use `pairing create --qr` and then `pairing submit --stdin`. In a container, run these through `exec` with a terminal (leave out `-T`), so that the width can be read and Ctrl-C cancels. See [what `--qr` draws](docs/signal-pairing-transport-interface.md#showing-the-code-in-a-terminal).
+
 ## Contracts and validation
 
 Versioned interfaces and fixtures cover encrypted push [v1](contracts/encrypted-push/v1/README.md), [v2](contracts/encrypted-push/v2/README.md), [v3](contracts/encrypted-push/v3/README.md) and [v4](contracts/encrypted-push/v4/README.md), [pairing v1](contracts/pairing/v1/README.md), [Molly primary v1](contracts/molly-primary/v1/README.md), and remote lock and erase [v1](contracts/remote-control/v1/README.md) and [v2](contracts/remote-control/v2/README.md). Consumers pin the applicable contract at an exact commit. Database migration does not upgrade an enrollment's negotiated protocol version.
