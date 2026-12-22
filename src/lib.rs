@@ -6,6 +6,7 @@
 //! and configuration modules private while a separate host API is developed.
 
 mod cli;
+mod compact_offer;
 mod config;
 mod control;
 mod db;
