@@ -15,6 +15,9 @@ Migration from 1 to 2: `add_receiver` QR payloads now emit
 `add_receiver` `offer` event includes `account_tag`. `pair_bridge` stays on
 `collie_pairing_transport: 2`. The `pairing/v1` offer, sealed request,
 response and bridge frame (`COLLIESOCKET-PAIR\0\x01`) are unchanged.
+Phones that only accept transports 1 and 2, including Collie IM 8.40.2-1,
+reject the new `add_receiver` QR. Release phone support before shipping a
+CollieSocket that emits it.
 
 ## Command
 
@@ -85,7 +88,7 @@ For `add_receiver`:
 | `offer_json` | The exact pairing/v1 offer text, byte for byte what `pairing create` prints. |
 | `signal_provisioning_uuid` | `pair_bridge` only. Signal's temporary provisioning address. Despite the name it is an opaque token, not a UUID: today 24 characters of padded base64url, such as `q-_9Zz0aB1cD2eF3gH4iJw==`. It is 1–64 characters from `A–Z a–z 0–9 - _ =`. |
 | `bridge_device_id` | `add_receiver` only. The linked-device ID (2 or more) of the account's encrypted bridge that the session is bound to. |
-| `account_tag` | `add_receiver` only. 22-character canonical unpadded base64url account verification tag (`account_tag`) binding the session to the target account without revealing its ACI. |
+| `account_tag` | `add_receiver` only. 22-character canonical unpadded base64url tag that lets a phone notice it is signed in to a different account. It prevents mistakes and is not authentication: its key is public, so anyone who knows the ACI can compute it. |
 | `qr_payload` | The exact text to put in the QR code. Render it as is; do not re-serialize it. |
 
 Signal closes a provisioning socket after 90 seconds, after delivering a
@@ -315,7 +318,9 @@ offer rules.
 The offer's `intent` must be `pair_bridge` in the first form and
 `add_receiver` in the second; a phone rejects any other combination.
 `account_tag` is required on `collie_pairing_transport: 3` for `add_receiver`
-and rejected on `pair_bridge`. Neither `qr_payload` nor `offer_json` ever
+and rejected on `pair_bridge`. CollieSocket emits `pair_bridge` only as
+transport 2. A phone or host may also accept the same `pair_bridge` form with
+`collie_pairing_transport: 3`, without `account_tag`. Neither `qr_payload` nor `offer_json` ever
 contains the raw `account_id` / ACI.
 CollieSocket never adds `submit_url`. Pack may add an HTTPS `submit_url`
 member to the `pair_bridge` form only, after `collie_pairing_transport`, when
@@ -347,10 +352,13 @@ account ACI in constant time before sending any Signal message.
 
 - **No raw ACI disclosure:** Neither `qr_payload`, `offer_json`, nor the
   compact clipboard form includes the account's ACI in plaintext.
-- **Unlinkable across sessions:** Each pairing session generates a fresh
+- **Tags are unlinkable across sessions:** Each pairing session generates a fresh
   ephemeral X25519 `server_public_key` (used as the HMAC key) and a fresh
   random UUID v4 `session_id`, so `account_tag` values from two sessions for
-  the same account cannot be linked without knowing the account's ACI.
+  the same account cannot be linked without knowing the account's ACI. The QR
+  payloads can still be linked: each one also carries the installation's
+  long-lived `vapid_public_key` and `host_label`. Anyone who matches one tag to
+  an account has identified the account behind every QR from that installation.
 - **Offline candidate testing:** Because the linked device verifies
   `account_tag` locally before sending any Signal message, any holder of the QR
   payload can test a specific known candidate ACI offline against `account_tag`
