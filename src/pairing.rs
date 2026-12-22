@@ -167,6 +167,10 @@ impl Offer {
     pub(crate) fn expires_at(&self) -> i64 {
         self.expires_at
     }
+
+    pub(crate) fn server_public_key(&self) -> &str {
+        &self.server_public_key
+    }
 }
 
 pub(crate) fn status(id: &str, cancel: bool) -> Result<Value, Error> {

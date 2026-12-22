@@ -62,17 +62,19 @@ The cryptographic [pairing/v1](../contracts/pairing/v1/README.md) contract (`Off
 
 Linked devices may be rejected by Signal's `/v1/provisioning/{uuid}` endpoint (which is intended for primary-device linking). Because a bridge device (`bridgeDeviceId >= 2`) is **already** connected to Signal for `add_receiver`:
 
-1. **QR payload (`collie_pairing_transport: 2`):**
+1. **QR payload (`collie_pairing_transport: 3`, superseding transport 2 for `add_receiver`):**
    ```json
    {
-     "collie_pairing_transport": 2,
+     "collie_pairing_transport": 3,
      "bridge_device_id": 2,
      "signal_bridge_submit": true,
+     "account_tag": "<22-char base64url HMAC-SHA256 tag>",
      "offer": { "...exact pairing/v1 Offer with intent=add_receiver..." }
    }
    ```
-2. **Phone seals and sends directly to the bridge over Signal:**
-   - Linked device validates `offer` (`intent == "add_receiver"`), obtains its UnifiedPush endpoint, and seals the v4 receiver enrollment with `PairingV1.seal(...)`.
+2. **Phone verifies `account_tag`, seals, and sends directly to the bridge over Signal:**
+   - Linked device validates `offer` (`intent == "add_receiver"`) and, for transport 3, checks `account_tag` against its own Signal account ACI in constant time before sending any Signal message (so an account mismatch fails locally even when two accounts share the same `bridge_device_id`).
+   - Linked device obtains its UnifiedPush endpoint and seals the v4 receiver enrollment with `PairingV1.seal(...)`.
    - Linked device sends an opaque Signal message addressed to `(selfAci, bridgeDeviceId)` with a distinct framing prefix (`COLLIESOCKET-PAIR\0\x01` + UTF-8 `sealed.json`, max 11,283 bytes)—using the same delivery path as `ControlFrameV4`.
 3. **CollieSocket receives, verifies, and confirms:**
    - CollieSocket's existing Signal WebSocket handler recognizes the `COLLIESOCKET-PAIR\0\x01` prefix, verifies the sender is the same account (`selfAci`), enforces the session lookup + `PairingV1` X25519/AES-GCM decryption, and commits the v4 receiver enrollment.

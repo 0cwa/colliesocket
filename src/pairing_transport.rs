@@ -5,6 +5,8 @@
 //! `docs/signal-pairing-transport-interface.md`.
 use std::{cell::RefCell, future::Future};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use openssl::{hash::MessageDigest, memcmp, pkey::PKey, sign::Signer};
 use serde_json::{json, Value};
 use tokio::time::{self, Duration, Instant};
 
@@ -12,6 +14,7 @@ use crate::{
     config,
     pairing::{self, Channel, Intent, Offer, MAX_REQUEST_BYTES},
     push,
+    push_store::canonical_uuid,
     ws::{provisioning, tls},
 };
 
@@ -103,9 +106,111 @@ fn provisioning_payload(address: &str, offer_json: &str) -> String {
     )
 }
 
-fn bridge_payload(device: u32, offer_json: &str) -> String {
+/// Domain separator for the transport-3 `add_receiver` account verification tag.
+const ACCOUNT_TAG_PREFIX: &[u8; 38] = b"colliesocket-pairing-account-check-v1\0";
+
+fn uuid_bytes(value: &str) -> Result<[u8; 16], &'static str> {
+    if !canonical_uuid(value, false) {
+        return Err("invalid_offer");
+    }
+    let mut out = [0u8; 16];
+    let mut idx = 0;
+    for chunk in value.split('-') {
+        for pair in chunk.as_bytes().chunks_exact(2) {
+            let hex = std::str::from_utf8(pair).map_err(|_| "invalid_offer")?;
+            out[idx] = u8::from_str_radix(hex, 16).map_err(|_| "invalid_offer")?;
+            idx += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn decode_b64_fixed<const N: usize>(value: &str) -> Result<[u8; N], &'static str> {
+    let bytes = B64.decode(value).map_err(|_| "invalid_offer")?;
+    let fixed: [u8; N] = bytes.try_into().map_err(|_| "invalid_offer")?;
+    if B64.encode(fixed) != value {
+        return Err("invalid_offer");
+    }
+    Ok(fixed)
+}
+
+/// Compute the raw 16-byte `account_tag` for transport-3 `add_receiver`.
+pub(crate) fn account_tag_bytes(
+    server_public_key: &[u8; 32],
+    session_id: &[u8; 16],
+    bridge_device_id: u32,
+    account_id: &[u8; 16],
+) -> Result<[u8; 16], &'static str> {
+    let mut message = Vec::with_capacity(74);
+    message.extend_from_slice(ACCOUNT_TAG_PREFIX);
+    message.extend_from_slice(session_id);
+    message.extend_from_slice(&bridge_device_id.to_be_bytes());
+    message.extend_from_slice(account_id);
+    debug_assert_eq!(message.len(), 74);
+
+    let key = PKey::hmac(server_public_key).map_err(|_| "state_unavailable")?;
+    let digest = Signer::new(MessageDigest::sha256(), &key)
+        .and_then(|mut signer| signer.sign_oneshot_to_vec(&message))
+        .map_err(|_| "state_unavailable")?;
+    digest
+        .get(..16)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or("state_unavailable")
+}
+
+fn account_tag_raw(
+    server_public_key: &str,
+    session_id: &str,
+    bridge_device_id: u32,
+    account_id: &str,
+) -> Result<[u8; 16], &'static str> {
+    let server_public_key = decode_b64_fixed::<32>(server_public_key)?;
+    let session_id = uuid_bytes(session_id)?;
+    let account_id = uuid_bytes(account_id)?;
+    account_tag_bytes(
+        &server_public_key,
+        &session_id,
+        bridge_device_id,
+        &account_id,
+    )
+}
+
+/// Compute the 22-character canonical unpadded base64url `account_tag` for
+/// transport-3 `add_receiver`.
+pub(crate) fn account_tag(
+    server_public_key: &str,
+    session_id: &str,
+    bridge_device_id: u32,
+    account_id: &str,
+) -> Result<String, &'static str> {
+    let tag = account_tag_raw(server_public_key, session_id, bridge_device_id, account_id)?;
+    Ok(B64.encode(tag))
+}
+
+/// Constant-time verification of a 22-character canonical unpadded base64url
+/// `account_tag` against a candidate account.
+#[allow(dead_code)]
+pub(crate) fn verify_account_tag(
+    tag: &str,
+    server_public_key: &str,
+    session_id: &str,
+    bridge_device_id: u32,
+    account_id: &str,
+) -> bool {
+    let Ok(decoded) = decode_b64_fixed::<16>(tag) else {
+        return false;
+    };
+    let Ok(expected) = account_tag_raw(server_public_key, session_id, bridge_device_id, account_id)
+    else {
+        return false;
+    };
+    memcmp::eq(&decoded, &expected)
+}
+
+fn bridge_payload(device: u32, account_tag: &str, offer_json: &str) -> String {
     format!(
-        "{{\"collie_pairing_transport\":2,\"bridge_device_id\":{device},\"signal_bridge_submit\":true,\"offer\":{offer_json}}}"
+        "{{\"collie_pairing_transport\":3,\"bridge_device_id\":{device},\"signal_bridge_submit\":true,\"account_tag\":{},\"offer\":{offer_json}}}",
+        Value::from(account_tag)
     )
 }
 
@@ -342,6 +447,13 @@ async fn listen_bridge(
         let _ = pairing::status(&id, true);
         return failed(Some(&id), "state_unavailable");
     };
+    let tag = match account_tag(offer.server_public_key(), &id, device, account) {
+        Ok(tag) => tag,
+        Err(code) => {
+            let _ = pairing::status(&id, true);
+            return failed(Some(&id), code);
+        }
+    };
     emit(json!({
         "event": "offer",
         "intent": "add_receiver",
@@ -349,7 +461,8 @@ async fn listen_bridge(
         "expires_at": offer.expires_at(),
         "offer_json": exact,
         "bridge_device_id": device,
-        "qr_payload": bridge_payload(device, &exact),
+        "account_tag": tag,
+        "qr_payload": bridge_payload(device, &tag, &exact),
     }));
     let state = tokio::select! {
         _ = &mut cancel => cancel_session(&id),
@@ -459,10 +572,86 @@ mod tests {
             r#"{"collie_pairing_transport":2,"signal_provisioning_uuid":"q-_9Zz0aB1cD2eF3gH4iJw==","offer":{"b":1,"a":"x"}}"#
         );
         serde_json::from_str::<Value>(&payload).unwrap();
+        let tag = "vvchh2DxEwEcYMDjA-pAtQ";
+        let bridge = bridge_payload(2, tag, offer);
         assert_eq!(
-            bridge_payload(2, offer),
-            r#"{"collie_pairing_transport":2,"bridge_device_id":2,"signal_bridge_submit":true,"offer":{"b":1,"a":"x"}}"#
+            bridge,
+            r#"{"collie_pairing_transport":3,"bridge_device_id":2,"signal_bridge_submit":true,"account_tag":"vvchh2DxEwEcYMDjA-pAtQ","offer":{"b":1,"a":"x"}}"#
         );
+        serde_json::from_str::<Value>(&bridge).unwrap();
+        assert!(!bridge.contains(ACCOUNT));
+        assert!(!bridge.to_lowercase().contains(&ACCOUNT.to_lowercase()));
+    }
+
+    #[test]
+    fn account_tag_matches_deterministic_vector_and_separates_accounts() {
+        let server_public_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        let session_id = "11111111-2222-4333-8444-555555555555";
+        let other_account = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        let tag_a = account_tag(server_public_key, session_id, 2, ACCOUNT).unwrap();
+        assert_eq!(tag_a, "vvchh2DxEwEcYMDjA-pAtQ");
+        assert_eq!(tag_a.len(), 22);
+
+        // Two different accounts sharing the same bridge_device_id produce distinct tags.
+        let tag_b = account_tag(server_public_key, session_id, 2, other_account).unwrap();
+        assert_eq!(tag_b.len(), 22);
+        assert_ne!(tag_a, tag_b);
+
+        // Same account passes constant-time check; wrong account, device, session, key, or malformed tag fail.
+        assert!(verify_account_tag(
+            &tag_a,
+            server_public_key,
+            session_id,
+            2,
+            ACCOUNT
+        ));
+        assert!(!verify_account_tag(
+            &tag_a,
+            server_public_key,
+            session_id,
+            2,
+            other_account
+        ));
+        assert!(!verify_account_tag(
+            &tag_a,
+            server_public_key,
+            session_id,
+            3,
+            ACCOUNT
+        ));
+        assert!(!verify_account_tag(
+            &tag_a,
+            server_public_key,
+            "11111111-2222-4333-8444-555555555556",
+            2,
+            ACCOUNT
+        ));
+        assert!(!verify_account_tag(
+            &tag_a,
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHhA",
+            session_id,
+            2,
+            ACCOUNT
+        ));
+        assert!(!verify_account_tag(
+            "vvchh2DxEwEcYMDjA-pAtQ==",
+            server_public_key,
+            session_id,
+            2,
+            ACCOUNT
+        ));
+        // Non-canonical base64url trailing bits on the 22nd character ('R' vs 'Q') must fail.
+        assert!(!verify_account_tag(
+            "vvchh2DxEwEcYMDjA-pAtR",
+            server_public_key,
+            session_id,
+            2,
+            ACCOUNT
+        ));
+        // Non-canonical UUIDs and public keys are rejected.
+        assert!(account_tag(server_public_key, session_id, 2, &ACCOUNT.to_uppercase()).is_err());
+        assert!(account_tag("AAEC", session_id, 2, ACCOUNT).is_err());
     }
 
     #[test]

@@ -7,8 +7,17 @@ the bridge frame. The [pairing/v1](../contracts/pairing/v1/README.md) offer,
 sealed request, response and error codes are unchanged; this interface only
 moves the sealed request bytes over Signal.
 
-Interface version: 1. A change to anything on this page that a consumer can
+Interface version: 2. A change to anything on this page that a consumer can
 observe needs a new interface version and a migration note here.
+
+Migration from 1 to 2: `add_receiver` QR payloads now emit
+`collie_pairing_transport: 3` with a required `account_tag` member, and the
+`add_receiver` `offer` event includes `account_tag`. `pair_bridge` stays on
+`collie_pairing_transport: 2`. The `pairing/v1` offer, sealed request,
+response and bridge frame (`COLLIESOCKET-PAIR\0\x01`) are unchanged.
+Phones that only accept transports 1 and 2, including Collie IM 8.40.2-1,
+reject the new `add_receiver` QR. Release phone support before shipping a
+CollieSocket that emits it.
 
 ## Command
 
@@ -69,8 +78,8 @@ For `add_receiver`:
 
 ```json
 {"event":"offer","intent":"add_receiver","session_id":"…","expires_at":1767225600,
- "offer_json":"{…}","bridge_device_id":2,
- "qr_payload":"{\"collie_pairing_transport\":2,…}"}
+ "offer_json":"{…}","bridge_device_id":2,"account_tag":"vvchh2DxEwEcYMDjA-pAtQ",
+ "qr_payload":"{\"collie_pairing_transport\":3,…}"}
 ```
 
 | Member | Meaning |
@@ -79,6 +88,7 @@ For `add_receiver`:
 | `offer_json` | The exact pairing/v1 offer text, byte for byte what `pairing create` prints. |
 | `signal_provisioning_uuid` | `pair_bridge` only. Signal's temporary provisioning address. Despite the name it is an opaque token, not a UUID: today 24 characters of padded base64url, such as `q-_9Zz0aB1cD2eF3gH4iJw==`. It is 1–64 characters from `A–Z a–z 0–9 - _ =`. |
 | `bridge_device_id` | `add_receiver` only. The linked-device ID (2 or more) of the account's encrypted bridge that the session is bound to. |
+| `account_tag` | `add_receiver` only. 22-character canonical unpadded base64url tag that lets a phone notice it is signed in to a different account. It prevents mistakes and is not authentication: its key is public, so anyone who knows the ACI can compute it. |
 | `qr_payload` | The exact text to put in the QR code. Render it as is; do not re-serialize it. |
 
 Signal closes a provisioning socket after 90 seconds, after delivering a
@@ -227,10 +237,13 @@ seconds. It never logs addresses, frames or request bytes.
    and binds the session to that bridge's device ID and current private
    generation. Otherwise the run fails with `bridge_unavailable` or the
    create error, and no session exists.
-2. It prints `offer` with `bridge_device_id`.
-3. The linked device scans the QR, seals its v4 receiver enrollment and sends
-   the [bridge frame](#bridge-frame) to device `bridge_device_id` of its own
-   account, following [Sending the bridge frame](#sending-the-bridge-frame).
+2. It prints `offer` with `bridge_device_id` and `account_tag`.
+3. The linked device scans the QR, verifies `account_tag` in constant time
+   against its own Signal account ACI (failing with an actionable account
+   mismatch error before sending any Signal message if it differs), seals its
+   v4 receiver enrollment and sends the [bridge frame](#bridge-frame) to device
+   `bridge_device_id` of its own account, following
+   [Sending the bridge frame](#sending-the-bridge-frame).
    It must not use sealed sender: Signal sets the envelope's binary
    `source_service_id` from the sender's credentials, and the bridge
    requires it.
@@ -299,16 +312,64 @@ offer rules.
 `add_receiver`:
 
 ```json
-{"collie_pairing_transport":2,"bridge_device_id":<2..2147483647>,"signal_bridge_submit":true,"offer":<offer_json>}
+{"collie_pairing_transport":3,"bridge_device_id":<2..2147483647>,"signal_bridge_submit":true,"account_tag":"<22-char base64url>","offer":<offer_json>}
 ```
 
 The offer's `intent` must be `pair_bridge` in the first form and
 `add_receiver` in the second; a phone rejects any other combination.
+`account_tag` is required on `collie_pairing_transport: 3` for `add_receiver`
+and rejected on `pair_bridge`. CollieSocket emits `pair_bridge` only as
+transport 2. A phone or host may also accept the same `pair_bridge` form with
+`collie_pairing_transport: 3`, without `account_tag`. Neither `qr_payload` nor `offer_json` ever
+contains the raw `account_id` / ACI.
 CollieSocket never adds `submit_url`. Pack may add an HTTPS `submit_url`
 member to the `pair_bridge` form only, after `collie_pairing_transport`, when
 it also runs its own HTTPS fallback. It is optional; a phone rejects it on
 `add_receiver`. When it is present, the phone discloses that origin in its
 consent dialog and uses it only as a fallback after a Signal failure.
+
+### `account_tag` calculation
+
+For `add_receiver` transport 3, `account_tag` is computed as the first 16 bytes
+(128 bits) of HMAC-SHA256 encoded as 22-character canonical unpadded base64url
+(`URL_SAFE_NO_PAD`, RFC 4648 §5):
+
+- **HMAC key (32 bytes):** raw `offer.server_public_key` decoded from its
+  canonical unpadded base64url representation.
+- **Message (74 bytes):**
+  `b"colliesocket-pairing-account-check-v1\0"` (38 bytes)
+  `|| session_id` (16 bytes, `offer.session_id` UUID in big-endian/network byte order)
+  `|| bridge_device_id` (4 bytes, unsigned 32-bit integer in big-endian order)
+  `|| account_id` (16 bytes, canonical ACI UUID in big-endian/network byte order).
+- **Output:** `URL_SAFE_NO_PAD(HMAC-SHA256(server_public_key_32B, message)[0..16])`.
+
+Receivers must decode `account_tag` strictly as 16 canonical unpadded
+base64url bytes (22 characters, no `=` padding or noncanonical trailing bits)
+and compare it against the locally computed 16-byte tag for their own Signal
+account ACI in constant time before sending any Signal message.
+
+### Privacy and interoperability
+
+- **No raw ACI disclosure:** Neither `qr_payload`, `offer_json`, nor the
+  compact clipboard form includes the account's ACI in plaintext.
+- **Tags are unlinkable across sessions:** Each pairing session generates a fresh
+  ephemeral X25519 `server_public_key` (used as the HMAC key) and a fresh
+  random UUID v4 `session_id`, so `account_tag` values from two sessions for
+  the same account cannot be linked without knowing the account's ACI. The QR
+  payloads can still be linked: each one also carries the installation's
+  long-lived `vapid_public_key` and `host_label`. Anyone who matches one tag to
+  an account has identified the account behind every QR from that installation.
+- **Offline candidate testing:** Because the linked device verifies
+  `account_tag` locally before sending any Signal message, any holder of the QR
+  payload can test a specific known candidate ACI offline against `account_tag`
+  (searching an unknown 128-bit UUID v4 remains infeasible).
+- **Transport 2 interoperability:** `pair_bridge` continues to use
+  `collie_pairing_transport: 2` without `account_tag`. Existing transport 2
+  `add_receiver` QR payloads (without `account_tag`) continue to be accepted by
+  bridges using the unchanged `COLLIESOCKET-PAIR\0\x01` frame format; clients
+  that accept legacy transport 2 `add_receiver` payloads skip the pre-send
+  `account_tag` check when `collie_pairing_transport == 2` and require it when
+  `collie_pairing_transport == 3`.
 
 ## Bridge frame
 
@@ -383,7 +444,8 @@ redelivers it; the session's expiry bounds those retries.
   Signal's timeout close, rejection handling, the size limit, the deadline,
   keepalives and invalid address frames.
 - Unit tests in `src/pairing_transport.rs` cover the frame prefix, the
-  11,283-byte bound, the sender check and the QR payload text; tests in
+  11,283-byte bound, the sender check, the `account_tag` test vector,
+  constant-time verification and the QR payload text; tests in
   `src/cli/pairing.rs` cover the arguments.
 - `tests/signal_e2e.py` (with a `test-signal` build) runs the real binary
   against fake Signal TLS servers: a phone-sealed `pair_bridge` request relayed
@@ -392,35 +454,38 @@ redelivers it; the session's expiry bounds those retries.
   blocked by the SQLite writer lock and one after a pasted request consumed
   the session) and an unreachable Signal; and an `add_receiver` frame through
   the running bridge, sent with only the binary `source_service_id` as
-  current Signal servers send it, with sender (another ACI, sealed sender,
-  PNI, retired string field), intent, size and version rejections and the
-  confirmation push.
+  current Signal servers send it, with two-account `bridge_device_id` collision
+  (`account_tag` mismatch rejected pre-send with zero Signal frames, matching
+  account succeeding, and legacy transport 2 `add_receiver` compatibility),
+  sender (another ACI, sealed sender, PNI, retired string field), intent,
+  size and version rejections and the confirmation push.
 
-## Optional clipboard encoding for transport 2
+## Optional clipboard encoding for transport 2 and transport 3
 
-Pack can copy the current transport 2 offer as `collie-pair-2:` followed
-by canonical, unpadded base64url (RFC 4648 §5). This is a clipboard
-representation only. The CLI output, QR JSON and interface version stay
-unchanged. Older clients can scan the QR. Bare pairing offers and transport
-1 still use JSON. Treat the clipboard text as private and single-use.
+Pack can copy a transport 2 offer as `collie-pair-2:` or a transport 3 offer
+as `collie-pair-3:`, each followed by canonical, unpadded base64url
+(RFC 4648 §5). This is a clipboard representation only. Older clients can scan
+the QR. Bare pairing offers and transport 1 still use JSON. Treat the
+clipboard text as private and single-use.
 
 Read unsigned integers in big-endian order. Lengths count bytes. Fields
 appear in this order, without compression or trailing bytes.
 
 | Field | Encoding |
 | --- | --- |
-| Version | One byte, 2 |
+| Version | One byte: `2` for `collie-pair-2:`, `3` for `collie-pair-3:` |
 | Flags | One byte. Bit 0 selects `add_receiver` when set and `pair_bridge` otherwise. Bits 1 and 2 indicate provider origin and submit URL respectively. Bits 3–7 must be zero. |
 | Session ID | 16 raw UUID v4 bytes in network order |
 | Expiry | u64 epoch seconds, 1 through 9,007,199,254,740,991 |
 | VAPID public key | 65 bytes, uncompressed P-256 point |
 | Server public key | 32 bytes, X25519 u-coordinate in its original byte order |
-| Route | For `pair_bridge`, u8 length then 1–64 ASCII bytes of `signal_provisioning_uuid` matching `[A-Za-z0-9_=-]+`. For `add_receiver`, u32 `bridge_device_id` from 2 through 2,147,483,647, implying `signal_bridge_submit: true`. |
+| Route | For `pair_bridge`, u8 length then 1–64 ASCII bytes of `signal_provisioning_uuid` matching `[A-Za-z0-9_=-]+`. For `add_receiver`, u32 `bridge_device_id` from 2 through 2,147,483,647, implying `signal_bridge_submit: true`; for version `3` with bit 0 set, 16 raw bytes of `account_tag` immediately follow `bridge_device_id`. |
 | Host label | u8 length then 1–64 UTF-8 bytes |
 | Provider origin, if present | u16 length then 1–2,048 UTF-8 bytes |
 | Submit URL, if present | u16 length then 1–2,048 UTF-8 bytes, only for `pair_bridge` |
 
 Reject padding, noncanonical trailing bits and inputs longer than 4,096
-characters including the prefix. Reconstruct the transport 2 wrapper and
-pairing v1 offer, then apply the same validation, expiry and confirmation
-rules as for a scan.
+characters including the prefix. Reconstruct the transport 2 or transport 3
+wrapper (`"account_tag"` encoded as 22-character canonical unpadded base64url
+when version is `3` and bit 0 is set) and pairing v1 offer, then apply the
+same validation, expiry and confirmation rules as for a scan.
