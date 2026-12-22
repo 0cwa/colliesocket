@@ -629,7 +629,7 @@ mod tests {
         ));
         assert!(!verify_account_tag(
             &tag_a,
-            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHhA",
             session_id,
             2,
             ACCOUNT
