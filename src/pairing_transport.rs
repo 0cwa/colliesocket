@@ -214,6 +214,15 @@ fn bridge_payload(device: u32, account_tag: &str, offer_json: &str) -> String {
     )
 }
 
+/// The QR text for adding a linked device when the request will be shared by
+/// hand instead of sent over Signal. Collie IM refuses a bare `add_receiver`
+/// offer, so this carries the bridge's device ID (transport 1, as Collie Pack).
+pub(crate) fn offline_bridge_payload(device: u32, offer_json: &str) -> String {
+    format!(
+        "{{\"collie_pairing_transport\":1,\"bridge_device_id\":{device},\"offer\":{offer_json}}}"
+    )
+}
+
 fn provisioning_offer(offer: &Offer, offer_json: &str, address: &str) -> Value {
     json!({
         "event": "offer",

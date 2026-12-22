@@ -30,7 +30,7 @@ endpoint policy.
 ```sh
 mollysocket -c CONFIG pairing listen-signal --host-label LABEL \
   [--intent pair_bridge|add_receiver] [--account-id ACI] \
-  [--provider-origin ORIGIN] [--ttl-seconds N] [--cancel-on-stdin-close]
+  [--provider-origin ORIGIN] [--ttl-seconds N] [--cancel-on-stdin-close] [--qr]
 ```
 
 | Argument | Meaning |
@@ -41,6 +41,7 @@ mollysocket -c CONFIG pairing listen-signal --host-label LABEL \
 | `--provider-origin ORIGIN` | As in `pairing create`. Without it, a configuration with exactly one allowed endpoint origin advertises that origin. |
 | `--ttl-seconds N` | Offer lifetime, 1–600, default 300. |
 | `--cancel-on-stdin-close` | Cancel the session when standard input reaches end of file. Recommended for Pack (see [Cancellation](#cancellation)). |
+| `--qr` | Also show each code on standard error, for a person at a terminal (see [below](#showing-the-code-in-a-terminal)). Standard output does not change. Hosts that parse the events leave it out. |
 
 There is no option to change the Signal URL. The service's `signal_env`
 selects `wss://chat.signal.org/v1/websocket/provisioning/` (Production) or
@@ -51,7 +52,8 @@ builds with the `test-signal` feature can point it at a loopback test server.
 ## Output
 
 Standard output carries JSON objects, one per line, each ending in `\n` and
-flushed as it is written. Standard error carries only logs; never parse it.
+flushed as it is written. Standard error carries only logs, and with `--qr` the
+picture and its text; never parse it.
 Pack already runs CollieSocket with `RUST_LOG=off`.
 
 A run prints, in order:
@@ -158,6 +160,32 @@ Failure:
 | `session_consumed` | Another path used the session, for example `pairing submit` with a pasted request. If Pack submitted it, use that receipt and ignore this result. | Consumed. |
 | `invalid_session` | This listener's own session is unknown or was replaced. A delivered request for another session is a `rejected` event instead. | Unusable. |
 | other codes | A `pairing create` error, such as `invalid_offer`, `not_found` (no encrypted bridge for the account), `capacity_exceeded` or `state_unavailable`. | None, except `state_unavailable` with a `session_id`: the session may still be active, so run `pairing cancel SESSION_ID`. |
+
+## Showing the code in a terminal
+
+`--qr` on `pairing listen-signal` or `pairing create` writes to standard error,
+for each offer, the text to paste into Collie IM and then a QR code. It is off
+by default, so the interface version stays 2.
+
+- The text is the [short form](#optional-clipboard-encoding-for-transport-2-and-transport-3)
+  where there is one, and the payload itself otherwise.
+- The code holds `qr_payload` when its picture fits the terminal, and the short
+  form when only that fits. Collie IM scans both.
+- It is drawn black on white with explicit colours, so it is not inverted on a
+  dark theme. When neither text fits, no picture is drawn and the message says
+  how many columns are needed. The width is read from the terminal, or from
+  `COLUMNS`; without either, 80 is assumed.
+- A `pair_bridge` listener marks each later code as new. Scan only the latest.
+- If Signal fails after a `pair_bridge` offer, it shows the offer for
+  `pairing submit`.
+- `pairing create --qr` shows the offer for `pairing submit`. For
+  `add_receiver` the code is the transport-1 form
+  `{"collie_pairing_transport":1,"bridge_device_id":N,"offer":…}`, because
+  Collie IM refuses a bare `add_receiver` offer. Standard output is still the
+  bare offer.
+
+The code and text are as private as `qr_payload`. Do not redirect standard
+error to a log.
 
 ## Exit codes
 
@@ -464,9 +492,10 @@ redelivers it; the session's expiry bounds those retries.
 
 Pack can copy a transport 2 offer as `collie-pair-2:` or a transport 3 offer
 as `collie-pair-3:`, each followed by canonical, unpadded base64url
-(RFC 4648 §5). This is a clipboard representation only. Older clients can scan
-the QR. Bare pairing offers and transport 1 still use JSON. Treat the
-clipboard text as private and single-use.
+(RFC 4648 §5). CollieSocket's `--qr` prints the same text, and draws its QR
+code from it in a terminal too narrow for the payload's. Older clients can scan
+the payload's QR. Bare pairing offers and transport 1 still use JSON. Treat the
+text as private and single-use.
 
 Read unsigned integers in big-endian order. Lengths count bytes. Fields
 appear in this order, without compression or trailing bytes.
