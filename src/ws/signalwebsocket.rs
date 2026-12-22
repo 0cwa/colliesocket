@@ -26,6 +26,7 @@ use crate::{
     db::Connection,
     enrollment, pairing, pairing_transport, push,
     push_store::{PushStore, StoreError},
+    remote_erase,
     utils::post_allowed,
 };
 
@@ -231,12 +232,16 @@ impl SignalWebSocket {
             .as_ref()
             .and_then(|envelope| envelope.content.as_deref());
         let is_pairing = content.is_some_and(pairing_transport::is_frame);
-        let is_control = is_pairing || content.is_some_and(control::is_candidate);
+        let is_remote_offer = content.is_some_and(control::is_remote_offer);
+        let is_control =
+            is_pairing || is_remote_offer || content.is_some_and(control::is_candidate);
         if is_pairing {
             // Like control frames, recognized pairing frames never wake the
             // phone, and an accepted enrollment is durable before the ACK.
             self.apply_pairing(envelope.as_ref().expect("recognized_pairing_envelope"))
                 .await?;
+        } else if is_remote_offer {
+            self.apply_remote_offer(content.expect("recognized_offer_content"))?;
         } else if is_control {
             // Source, type and urgent are untrusted. Recognize the marker even
             // for malformed/forged frames, so they never become urgent wakes.
@@ -423,6 +428,43 @@ impl SignalWebSocket {
                 StoreError::StateUnavailable | StoreError::QueueFull | StoreError::CapacityExceeded,
             ) => Err(eyre!("control_state_unavailable")),
             _ => Ok(()),
+        }
+    }
+
+    /// Stores a phone's remote lock/erase offer. Signal is only the first
+    /// carrier: the resulting pairing does not depend on this connection.
+    fn apply_remote_offer(&self, bytes: &[u8]) -> Result<()> {
+        if !self.encrypted_mode || !config::is_uuid_valid(&self.original.uuid) {
+            return Ok(());
+        }
+        let (Some(generation), Some(receiver)) = (
+            self.private_generation.as_deref(),
+            control::remote_offer_receiver(bytes),
+        ) else {
+            return Ok(());
+        };
+        let co = self.current_connection()?;
+        let context = PushStore::open(config::get_db())
+            .and_then(|store| store.receiver_control(&co, generation, &receiver))
+            .map_err(|_| eyre!("control_state_unavailable"))?;
+        let Some(offer) = context.and_then(|context| {
+            control::decrypt_remote_offer(bytes, &co.uuid, co.device_id, &receiver, &context.key)
+        }) else {
+            return Ok(());
+        };
+        match remote_erase::receive_offer(
+            std::path::Path::new(config::get_db()),
+            &offer,
+            Some(&co.uuid),
+            push::now(),
+        ) {
+            // Leave it unacknowledged so that Signal delivers it again.
+            Err("state_unavailable") => Err(eyre!("control_state_unavailable")),
+            Err(code) => {
+                log::warn!("remote_offer_rejected {code}");
+                Ok(())
+            }
+            Ok(_) => Ok(()),
         }
     }
 

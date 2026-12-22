@@ -63,6 +63,14 @@ def compact(value):
     return json.dumps(value, separators=(",", ":")).encode()
 
 
+def load_remote_contract():
+    spec = importlib.util.spec_from_file_location(
+        "remote_control_v2", ROOT / "contracts/remote-control/v2/tools/conformance.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def private_file(path, data):
     path.write_bytes(data)
     path.chmod(0o600)
@@ -1350,6 +1358,108 @@ class Harness:
         require(self.provider.count == sent, "local removal unexpectedly contacted provider")
         self.mark("explicit idempotent local removal clears state and reports signal_unlinkedfalse")
 
+    def remote_offer(self, contract, path, sequence, account=ACCOUNT, previous=None):
+        """A phone's signed offer, built by code independent of the server."""
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        device = Ed25519PrivateKey.from_private_bytes(bytes([98] * 32))
+        offer = {**(previous or {
+            "protocol": contract.PROTOCOL, "account_id": account,
+            "product": "collieim-android-trailblazer", "installation_id": str(uuid.uuid4()),
+            "generation": 1, "label": "Synthetic phone",
+            "controller_public_key": encoded(contract.Owner(bytes([97] * 32)).public),
+            "device_public_key": encoded(contract.public(device)),
+            "pairing_secret": encoded(bytes([99] * 32)), "lock_allowed": True, "erase_allowed": True,
+            "p256dh": self.metadata["p256dh"], "auth": self.metadata["auth"],
+        }), "sequence": sequence, "endpoint": self.provider.origin + path}
+        offer["signature"] = encoded(device.sign(contract.offer_transcript(offer)))
+        return offer
+
+    def capture_remote(self, path):
+        observed, headers, body = self.provider.take(timeout=15)
+        require(observed == path and len(body) == 4096, "remote push used the wrong address or size")
+        return int(headers["ttl"]), self.checker.decrypt(body, self.private, self.auth)
+
+    def remote_erase(self):
+        self.stage = "remote lock and erase without a Signal account"
+        contract = load_remote_contract()
+        owner = contract.Owner(bytes([97] * 32))
+        require(self.rows("SELECT count(*) FROM connections") == [(0,)], "this stage needs an unlinked account")
+        first_path, second_path = "/SYNTHETIC-REMOTE-A", "/SYNTHETIC-REMOTE-B"
+        offer = self.remote_offer(contract, first_path, 1)
+        phone, target = contract.Phone(offer), ("--installation-id", offer["installation_id"])
+        waiting = self.cli("remote", "offer", "--stdin", data=compact(offer))
+        require(waiting["result"] == "waiting", "a new phone was not held for confirmation")
+        now = int(time.time())
+        lock_id, lock = owner.command(offer, "lock", now, 600)
+        self.cli("remote", "send", *target, "--stdin", data=encoded(lock).encode(), error="phone_not_approved")
+        self.cli("remote", "approve", *target, "--fingerprint", "0000-0000-0000-0000-0000-0000",
+                 error="fingerprint_mismatch")
+        expected = contract.fingerprint(contract.unb64(offer["device_public_key"]))
+        require(waiting["fingerprint"] == expected, "server and phone show different fingerprints")
+        narrow = self.make_config(allowed_uuids=[OTHER_ACCOUNT])
+        closed = self.make_config(allowed_endpoints=[])
+        self.cli("remote", "approve", *target, "--fingerprint", expected, config=narrow, error="invalid_enrollment")
+        self.cli("remote", "approve", *target, "--fingerprint", expected, config=closed, error="invalid_endpoint")
+        self.cli("remote", "approve", *target, "--fingerprint", expected)
+        require(self.cli("remote", "drain", "--once") == {"processed": True}, "approval was not confirmed to the phone")
+        _, confirmation = self.capture_remote(first_path)
+        require(json.loads(confirmation)["confirmed_sequence"] == 1, "wrong confirmation")
+        require(self.cli("remote", "drain", "--once") == {"processed": False}, "confirmation was repeated")
+        self.mark("an unlinked account can pair a phone after a fingerprint check;account and address rules still apply")
+
+        self.cli("remote", "send", *target, "--stdin", data=encoded(lock).encode(), config=narrow,
+                 error="invalid_enrollment")
+        sent = self.cli("remote", "send", *target, "--stdin", data=encoded(lock).encode())
+        require(sent["state"] == "sent" and not sent["device_receipt_verified"], "lock was not sent once")
+        ttl, plaintext = self.capture_remote(first_path)
+        require(590 <= ttl <= 600, "a timed command outlives its deadline at the provider")
+        require(phone.receive(plaintext, now) == {"action": "lock", "command_id": lock_id}, "phone refused the lock")
+
+        erase_id, erase = owner.command(offer, "erase", now)
+        self.provider.statuses.put(410)
+        gone = self.cli("remote", "send", *target, "--stdin", data=encoded(erase).encode())
+        self.capture_remote(first_path)
+        require(gone["state"] == "queued" and gone["http_status"] == 410, "a gone address dropped the erase")
+        require(self.cli("remote", "list")["phones"][0]["address_gone"], "a gone address was not reported")
+        moved = self.remote_offer(contract, second_path, 2, previous=offer)
+        require(self.cli("remote", "offer", "--stdin", data=compact(moved))["result"] == "updated",
+                "a known phone could not change its address")
+        self.cli("remote", "offer", "--stdin", data=compact(offer), error="offer_outdated")
+        for expected_count in (1, 2):
+            self.cli("remote", "drain", "--once")
+            ttl, plaintext = self.capture_remote(second_path)
+            require(6 * 3600 - 10 <= ttl <= 6 * 3600, "wrong provider lifetime for an erase")
+            require(phone.receive(plaintext, int(time.time())) == {"action": "erase", "command_id": erase_id},
+                    "phone refused the erase")
+            state = self.cli("remote", "status", "--command-id", erase_id)
+            require(state["state"] == "queued" and state["sent_count"] == expected_count, "erase was not kept")
+            require(state["next_attempt_at"] == state["last_sent_at"] + 6 * 3600, "erase is not repeated every 6 hours")
+            # Stands in for the six-hour wait.
+            self.rows("UPDATE remote_commands SET next_attempt_at=0 WHERE command_id=?", (erase_id,))
+        cancelled = self.cli("remote", "cancel", "--command-id", erase_id)
+        require(cancelled["state"] == "cancelled" and cancelled["may_run_until"] > time.time() + 6 * 3600 - 10,
+                "cancel hid that the last push can still run")
+        try:
+            phone.receive(plaintext, cancelled["may_run_until"] + 2)
+        except contract.Rejected:
+            pass
+        else:
+            raise CheckFailure("a replayed erase outlived the time shown to the owner")
+        self.cli("remote", "drain", "--once")
+        require(b"confirmed_sequence" in self.capture_remote(second_path)[1], "address change was not confirmed")
+        require(self.cli("remote", "drain", "--once") == {"processed": False}, "a cancelled erase was sent")
+        self.mark("lock and erase work with no Signal account;erase survives a gone address,follows a new one,repeats and cancels")
+
+        self.cli("remote", "remove", *target)
+        newer = self.remote_offer(contract, second_path, 3, previous=offer)
+        self.cli("remote", "offer", "--stdin", data=compact(newer), error="phone_removed")
+        require(self.cli("remote", "list") == {"phones": []}, "a removed phone is still listed")
+        raw = b"\n".join(self.outputs)
+        require(all(marker.encode() not in raw for marker in (first_path, second_path, offer["pairing_secret"])),
+                "remote commands printed an address or pairing secret")
+        self.mark("removal is final and remote output has no address or pairing secret")
+
     def run(self):
         self.enrollment_status()
         self.migrations()
@@ -1363,6 +1473,7 @@ class Harness:
         self.legacy_boundaries()
         self.worker_and_discovery()
         self.redaction_and_removal()
+        self.remote_erase()
         self.receiver_fanout()
 
 

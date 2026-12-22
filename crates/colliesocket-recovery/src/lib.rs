@@ -5,6 +5,8 @@ use serde::{Deserialize, Deserializer as _, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 
+pub mod v2;
+
 pub const PROTOCOL_DISCRIMINANT: &str = "remote-control/v1";
 pub const MAGIC: &[u8; 16] = b"COLLIESOCKET-RC\x01";
 pub const RECEIPT_MAGIC: &[u8; 24] = b"COLLIESOCKET-RC-RCPT\x00\x00\x00\x01";
