@@ -19,7 +19,7 @@ The [image guide](docs/IMAGE.md) explains how to build and smoke-test a local ca
 
 ## Contracts and validation
 
-Versioned interfaces and fixtures cover encrypted push [v1](contracts/encrypted-push/v1/README.md), [v2](contracts/encrypted-push/v2/README.md), [v3](contracts/encrypted-push/v3/README.md) and [v4](contracts/encrypted-push/v4/README.md), [pairing v1](contracts/pairing/v1/README.md), and [Molly primary v1](contracts/molly-primary/v1/README.md). Consumers pin the applicable contract at an exact commit. Database migration does not upgrade an enrollment's negotiated protocol version.
+Versioned interfaces and fixtures cover encrypted push [v1](contracts/encrypted-push/v1/README.md), [v2](contracts/encrypted-push/v2/README.md), [v3](contracts/encrypted-push/v3/README.md) and [v4](contracts/encrypted-push/v4/README.md), [pairing v1](contracts/pairing/v1/README.md), [Molly primary v1](contracts/molly-primary/v1/README.md), and remote lock and erase [v1](contracts/remote-control/v1/README.md) and [v2](contracts/remote-control/v2/README.md). Consumers pin the applicable contract at an exact commit. Database migration does not upgrade an enrollment's negotiated protocol version.
 
 Encrypted push v1–v4 and Signal-native pairing have implementation and test coverage. CI checks locked Rust builds, synthetic Signal delivery and local image builds with isolated packaging smoke tests. These checks do not establish live phone delivery or end-to-end acceptance; Molly primary and linked receiver operation also require live acceptance. Provider acceptance does not prove device delivery. Consult each contract for its scope and limitations.
 
