@@ -21,12 +21,13 @@ from jsonschema import Draft202012Validator, ValidationError
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 PROTOCOL = "backup-offer/v1"
-LIFETIME = 600
+LIFETIME = 660
 TOLERANCE = 60
 SEND_MARGIN = 10
 MAX_JSON = 3072
 PADDED = 3993
 MAX_RETAINED = 32
+MAX_WRONG_ENTRIES = 3
 NETWORKS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")]
 
 
@@ -58,9 +59,9 @@ def schema(name):
 OFFER, MESSAGE = schema("offer"), schema("message")
 
 
-def certificate_code(offer):
-    digest = hashlib.sha256(base64.b64decode(offer["certificate"])).hexdigest().upper()
-    return "-".join(digest[i:i + 4] for i in range(0, 24, 4))
+def confirmation_code(line):
+    digest = hashlib.sha256(b"collie-backup-offer/v1:confirm\0" + line.encode("ascii")).digest()
+    return f"{int.from_bytes(digest[:8], 'big') % 1_000_000:06}"
 
 
 def check_offer(line):
@@ -106,9 +107,13 @@ def sender_check(line, now):
 
 
 class Phone:
-    """The receiving rules of the README, with its state in memory."""
+    """The receiving rules of the README, with its state in memory.
 
-    def __init__(self, receiver_id, instance, subscription_epoch, import_id, clock_high_water=0):
+    Each method is one step under the lock of the README's rules.
+    """
+
+    def __init__(self, account, receiver_id, instance, subscription_epoch, import_id, clock_high_water=0):
+        self.account = account
         self.identity = {"receiver_id": receiver_id, "instance": instance,
                          "subscription_epoch": subscription_epoch, "import_id": import_id}
         self.clock_high_water = clock_high_water
@@ -116,9 +121,18 @@ class Phone:
         self.locked = False
         self.on_screen = False
         self.pending = None
+        self.wrong_entries = 0
+        self.pairing = None
+        self.backup = None
+
+    def owner(self):
+        return self.account, dict(self.identity)
 
     def receive(self, plaintext, now):
-        """Accept a message for the owner to confirm. This never connects."""
+        """Accept a message for the owner to confirm. This never connects.
+
+        Return the only thing that the notification may carry.
+        """
         if self.locked:
             raise Rejected("locked")
         text = plaintext.rstrip(b" ")
@@ -145,32 +159,65 @@ class Phone:
             raise Rejected("duplicate")
         if len(retained) >= MAX_RETAINED:
             raise Rejected("too_many_offers")
-        offer, offer_expires = check_offer(message["offer"])
+        _, offer_expires = check_offer(message["offer"])
         if offer_expires != expires:
             raise Rejected("invalid_offer")
-        if self.pending and self.on_screen and now < self.pending["expires_at"]:
+        if self.pairing or (self.pending and self.on_screen and now < self.pending["expires_at"]):
             raise Rejected("busy")
         self.seen = {**retained, message["offer_id"]: expires}
         self.clock_high_water = now
-        self.pending = message
-        self.on_screen = False
-        return {"address": offer["url"], "tunnel": offer.get("tunnel"), "code": certificate_code(offer)}
+        self.pending = {**message, "owner": self.owner()}
+        self.on_screen, self.wrong_entries = False, 0
+        return message["offer_id"]
+
+    def forget(self):
+        self.pending, self.on_screen, self.pairing = None, False, None
 
     def lock(self):
-        self.locked, self.pending, self.on_screen = True, None, False
+        self.locked = True
+        self.forget()
 
-    def confirm(self, now):
-        """The owner agreed. Return the text for the existing pairing code."""
-        message, self.pending, self.on_screen = self.pending, None, False
-        if self.locked or message is None:
+    def current(self, offer_id, now):
+        """The pending offer, if it is this one and may still be used."""
+        message = self.pending
+        if self.locked or message is None or message["offer_id"] != offer_id:
             raise Rejected("nothing_to_confirm")
-        if now < self.clock_high_water:
-            raise Rejected("clock_rollback")
-        if now >= message["expires_at"]:
-            raise Rejected("expired")
-        if any(message[key] != value for key, value in self.identity.items()):
-            raise Rejected("receiver_mismatch")
+        reason = ("clock_rollback" if now < self.clock_high_water else
+                  "expired" if now >= message["expires_at"] else
+                  "receiver_mismatch" if message["owner"] != self.owner() else None)
+        if reason:
+            self.forget()
+            raise Rejected(reason)
+        return message
+
+    def open(self, offer_id, now):
+        """The owner opened the notification. Return what the request shows."""
+        offer = json.loads(self.current(offer_id, now)["offer"])
+        self.on_screen = True
+        return {"address": offer["url"], "tunnel": offer.get("tunnel"), "replaces": self.backup}
+
+    def confirm(self, offer_id, entry, now):
+        """The owner typed a number. Return the text for the existing pairing code."""
+        message = self.current(offer_id, now)
+        if not self.on_screen:
+            raise Rejected("nothing_to_confirm")
+        if not re.fullmatch(r"[0-9]{6}", entry):
+            raise Rejected("not_six_digits")
+        if entry != confirmation_code(message["offer"]):
+            self.wrong_entries += 1
+            if self.wrong_entries == MAX_WRONG_ENTRIES:
+                self.forget()
+            raise Rejected("wrong_number")
+        self.forget()
+        self.pairing = message["owner"]
         return message["offer"]
+
+    def finish(self, connection):
+        """Barkup accepted the token. Only now replace the old connection."""
+        pairing, self.pairing = self.pairing, None
+        if self.locked or pairing is None or pairing != self.owner():
+            raise Rejected("pairing_cancelled")
+        self.backup = connection
 
 
 def compact(value):
@@ -210,12 +257,101 @@ def rejected_by_v4(plaintext):
     return False
 
 
+def phone_states(base, line, identity, now):
+    """What happens after a valid message. Return the number of refusals checked."""
+    number, end = confirmation_code(line), base["expires_at"]
+    wrong = f"{(int(number) + 1) % 1_000_000:06}"
+    checks = []
+
+    def message(index):
+        offer_id = f"00000000-0000-4000-8000-{index:012x}"
+        return offer_id, compact({**base, "offer_id": offer_id})
+
+    def refuse(reason, name, operation, *arguments):
+        rejected(lambda: operation(*arguments), reason, name)
+        checks.append(name)
+
+    def showing(index=1, at=now):
+        phone = Phone(*identity)
+        offer_id = phone.receive(message(index)[1], at)
+        assert offer_id == message(index)[0], "the notification may carry only the offer_id"
+        phone.open(offer_id, at)
+        return phone, offer_id
+
+    phone, first = showing()
+    phone.backup = "old connection"
+    assert number not in str(phone.open(first, now)), "the phone must not show the number"
+    assert phone.open(first, now)["replaces"] == "old connection"
+    assert phone.confirm(first, number, now + 5) == line
+    assert phone.backup == "old connection", "replaced before the new offer was redeemed"
+    refuse("busy", "new offer while pairing", phone.receive, message(2)[1], now + 5)
+    phone.finish("new connection")
+    assert phone.backup == "new connection"
+    refuse("nothing_to_confirm", "second confirmation", phone.confirm, first, number, now + 5)
+    refuse("duplicate", "repeated push", phone.receive, message(1)[1], now + 5)
+    refuse("clock_rollback", "clock set back", phone.receive, message(2)[1], now - 1)
+
+    phone, first = showing()
+    refuse("busy", "swap behind an open request", phone.receive, message(2)[1], now + 1)
+    for entry in ("", number[:5], number + "0", " " + number[1:], "\u0661" * 6):
+        refuse("not_six_digits", "entry that is not six digits", phone.confirm, first, entry, now + 1)
+    for _ in range(MAX_WRONG_ENTRIES - 1):
+        refuse("wrong_number", "wrong number", phone.confirm, first, wrong, now + 1)
+        phone.open(first, now + 1)
+    assert phone.confirm(first, number, now + 1) == line, "a third entry must still work"
+    phone, first = showing()
+    for _ in range(MAX_WRONG_ENTRIES):
+        refuse("wrong_number", "wrong number", phone.confirm, first, wrong, now + 1)
+    refuse("nothing_to_confirm", "right number after three wrong ones", phone.confirm, first, number, now + 1)
+    refuse("duplicate", "same offer after three wrong entries", phone.receive, message(1)[1], now + 1)
+
+    phone = Phone(*identity)
+    first, second = phone.receive(message(1)[1], now), phone.receive(message(2)[1], now)
+    refuse("nothing_to_confirm", "notification of a replaced offer", phone.open, first, now)
+    refuse("nothing_to_confirm", "number without an open request", phone.confirm, second, number, now)
+    phone.open(second, now)
+    refuse("nothing_to_confirm", "number for another offer", phone.confirm, first, number, now)
+    refuse("expired", "late confirmation", phone.confirm, second, number, end)
+
+    phone, first = showing()
+    phone.lock()
+    refuse("locked", "locked app", phone.receive, message(2)[1], now)
+    phone.locked = False
+    refuse("nothing_to_confirm", "request kept across a lock", phone.confirm, first, number, now)
+    for change_owner in (lambda phone: phone.identity.update(subscription_epoch=2 ** 40),
+                         lambda phone: setattr(phone, "account", "another account")):
+        phone, first = showing()
+        change_owner(phone)
+        refuse("receiver_mismatch", "owner changed before confirmation", phone.confirm, first, number, now)
+        phone, first = showing()
+        phone.backup = "old connection"
+        phone.confirm(first, number, now)
+        change_owner(phone)
+        refuse("pairing_cancelled", "owner changed while pairing", phone.finish, "new connection")
+        assert phone.backup == "old connection"
+    phone, first = showing()
+    phone.confirm(first, number, now)
+    phone.lock()
+    phone.locked = False
+    refuse("pairing_cancelled", "locked while pairing", phone.finish, "new connection")
+
+    phone = Phone(*identity)
+    for index in range(MAX_RETAINED):
+        phone.receive(message(index)[1], now)
+    refuse("too_many_offers", "flood", phone.receive, message(MAX_RETAINED)[1], now)
+    return len(checks)
+
+
 def main():
     line = (FIXTURES / "offer.json").read_text().removesuffix("\n")
     cases = json.loads((FIXTURES / "offer-cases.json").read_text())
     now = cases["now"]
     assert sender_check(line, now) == cases["expires_at"]
-    assert certificate_code(json.loads(line)) == cases["certificate_code"]
+    vectors = json.loads((FIXTURES / "confirmation-codes.json").read_text())["vectors"]
+    for vector in vectors:
+        check_offer(vector["offer"])
+        assert confirmation_code(vector["offer"]) == vector["confirmation_code"], vector["name"]
+    assert vectors[0]["offer"] == line and any(v["confirmation_code"].startswith("0") for v in vectors)
     for case in cases["cases"]:
         text = case["raw"].replace("$OFFER", line) if "raw" in case else change(json.loads(line), case)
         run = lambda: sender_check(text, case.get("now", now))
@@ -223,7 +359,7 @@ def main():
 
     base = json.loads((FIXTURES / "message.json").read_text())
     assert base["offer"] == line, "the message must carry Barkup's line unchanged"
-    identity = [base[key] for key in ("receiver_id", "instance", "subscription_epoch", "import_id")]
+    identity = ["account"] + [base[key] for key in ("receiver_id", "instance", "subscription_epoch", "import_id")]
     padded = compact(base).ljust(PADDED, b" ")
     assert rejected_by_v4(padded), "an older phone must refuse this message"
     messages = json.loads((FIXTURES / "message-cases.json").read_text())["cases"]
@@ -237,31 +373,7 @@ def main():
         else:
             run()
 
-    phone = Phone(*identity)
-    assert phone.receive(padded, now)["code"] == cases["certificate_code"]
-    assert phone.confirm(now + 5) == line
-    rejected(lambda: phone.confirm(now + 5), "nothing_to_confirm", "second confirmation")
-    rejected(lambda: phone.receive(padded, now + 5), "duplicate", "repeated push")
-    rejected(lambda: phone.receive(padded, now - 1), "clock_rollback", "clock set back")
-    other = {**base, "offer_id": "99999999-9999-4999-8999-999999999999"}
-    phone.receive(compact(other), now + 6)
-    phone.on_screen = True
-    third = compact({**base, "offer_id": "99999999-9999-4999-8999-999999999998"})
-    rejected(lambda: phone.receive(third, now + 7), "busy", "swap behind an open prompt")
-    rejected(lambda: phone.confirm(base["expires_at"]), "expired", "late confirmation")
-    phone.receive(third, now + 8)
-    phone.lock()
-    rejected(lambda: phone.receive(padded, now + 9), "locked", "locked app")
-    phone.locked = False
-    rejected(lambda: phone.confirm(now + 9), "nothing_to_confirm", "prompt kept across a lock")
-    phone = Phone(*identity)
-    for number in range(MAX_RETAINED):
-        phone.receive(compact({**base, "offer_id": f"00000000-0000-4000-8000-{number:012x}"}), now)
-    rejected(lambda: phone.receive(padded, now), "too_many_offers", "flood")
-    phone = Phone(*identity)
-    phone.receive(padded, now)
-    phone.identity["subscription_epoch"] += 1
-    rejected(lambda: phone.confirm(now), "receiver_mismatch", "receiver replaced before confirmation")
+    states = phone_states(base, line, identity, now)
 
     # The largest offer Barkup and Pack can make: eight routes and a tunnel.
     label = "a" * 63
@@ -272,7 +384,7 @@ def main():
     sender_check(text, now)
     size = len(compact({**base, "instance": "i" * 128, "subscription_epoch": 2 ** 53 - 1, "offer": text}))
     assert size <= MAX_JSON
-    print(f"PASS {PROTOCOL}: {len(cases['cases'])} offer cases, {len(messages)} message cases, 12 phone state checks; "
+    print(f"PASS {PROTOCOL}: {len(cases['cases'])} offer cases, {len(messages)} message cases, {len(vectors)} numbers, {states} phone state checks; "
           f"largest offer {len(text)} bytes in {size} of {MAX_JSON} bytes")
 
 

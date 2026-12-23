@@ -20,7 +20,8 @@ pub enum BackupCommand {
     /// Send the line from `barkup pair create --phone` to one connected phone.
     ///
     /// Reads the line from standard input only. It is sent once and not stored.
-    /// The phone asks its owner before it connects. A result of
+    /// The phone asks its owner for the printed `confirmation_code` before it
+    /// connects. A result of
     /// `provider_accepted` does not show that the phone received it.
     Offer {
         #[arg(long)]

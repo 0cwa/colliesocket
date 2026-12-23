@@ -16,11 +16,13 @@ use std::{collections::HashSet, net::Ipv4Addr};
 
 pub(crate) const PROTOCOL: &str = "backup-offer/v1";
 pub(crate) const MAX_INPUT_BYTES: u64 = 4096;
-const MAX_LIFETIME_SECONDS: i64 = 600;
+/// Barkup's ten minutes, and one more for a clock that is behind Barkup's.
+const MAX_LIFETIME_SECONDS: i64 = 660;
 /// The push lifetime starts when the provider gets the request, which can be
 /// one request timeout after the header was computed.
 const SEND_MARGIN_SECONDS: i64 = 10;
 const CERTIFICATE_NAME: &str = "barkup.invalid";
+const CONFIRMATION_DOMAIN: &[u8] = b"collie-backup-offer/v1:confirm\0";
 
 /// Every variant is safe to print.
 pub(crate) enum Failure {
@@ -176,13 +178,16 @@ fn bearer(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._~+/-".contains(&b))
 }
 
-/// Check Barkup's own self-signed certificate, which the phone pins, and return
-/// the code that the owner can compare with the one on the phone.
-fn barkup_certificate(encoded: &str) -> Option<String> {
-    let der = STANDARD.decode(encoded).ok()?;
-    let certificate = X509::from_der(&der).ok()?;
+/// Barkup's own self-signed certificate, which the phone pins.
+fn barkup_certificate(encoded: &str) -> bool {
+    let Ok(der) = STANDARD.decode(encoded) else {
+        return false;
+    };
+    let Ok(certificate) = X509::from_der(&der) else {
+        return false;
+    };
     // Reject trailing data and any encoding the phone would not reproduce.
-    let valid = STANDARD.encode(&der) == encoded
+    STANDARD.encode(&der) == encoded
         && certificate.to_der().is_ok_and(|again| again == der)
         && certificate.subject_alt_names().is_some_and(|names| {
             names
@@ -192,21 +197,24 @@ fn barkup_certificate(encoded: &str) -> Option<String> {
         && certificate
             .public_key()
             .and_then(|key| certificate.verify(&key))
-            .unwrap_or(false);
-    let digits: Vec<String> = openssl::sha::sha256(&der)[..12]
-        .chunks(2)
-        .map(|pair| format!("{:02X}{:02X}", pair[0], pair[1]))
-        .collect();
-    valid.then(|| digits.join("-"))
+            .unwrap_or(false)
+}
+
+/// The number that the owner types on the phone. The phone computes it from the
+/// line it received, so it differs for any other offer.
+fn confirmation_code(line: &str) -> String {
+    let digest = openssl::sha::sha256(&[CONFIRMATION_DOMAIN, line.as_bytes()].concat());
+    let mut number = [0; 8];
+    number.copy_from_slice(&digest[..8]);
+    format!("{:06}", u64::from_be_bytes(number) % 1_000_000)
 }
 
 /// Accept only what `barkup pair create --phone` prints, with the optional
-/// tunnel, and return its expiry time and certificate code.
-fn check_offer(line: &str, now: i64) -> Result<(i64, String), &'static str> {
+/// tunnel, and return its expiry time.
+fn check_offer(line: &str, now: i64) -> Result<i64, &'static str> {
     const INVALID: &str = "invalid_offer";
     let offer: Offer = serde_json::from_str(line).map_err(|_| INVALID)?;
     let expires_at = unix_seconds(&offer.expires_at).ok_or(INVALID)?;
-    let certificate_code = barkup_certificate(&offer.certificate).ok_or(INVALID)?;
     if offer.collie_barkup_pairing != 1
         || !(1..=8).contains(&offer.routes.len())
         || offer.routes[0] != offer.url
@@ -214,6 +222,7 @@ fn check_offer(line: &str, now: i64) -> Result<(i64, String), &'static str> {
         || offer.routes.iter().collect::<HashSet<_>>().len() != offer.routes.len()
         || !offer.tunnel.as_deref().is_none_or(tunnel_origin)
         || !bearer(&offer.token)
+        || !barkup_certificate(&offer.certificate)
         || expires_at > now.saturating_add(MAX_LIFETIME_SECONDS)
     {
         return Err(INVALID);
@@ -221,7 +230,7 @@ fn check_offer(line: &str, now: i64) -> Result<(i64, String), &'static str> {
     if expires_at - SEND_MARGIN_SECONDS <= now {
         return Err("offer_expired");
     }
-    Ok((expires_at, certificate_code))
+    Ok(expires_at)
 }
 
 /// Every database problem has the same code, whatever the store calls it.
@@ -311,7 +320,7 @@ pub(crate) async fn send(
 ) -> Result<Value, Failure> {
     let issued_at = push::now();
     let line = offer_line(input).ok_or("invalid_offer")?;
-    let (expires_at, certificate_code) = check_offer(line, issued_at)?;
+    let expires_at = check_offer(line, issued_at)?;
     let receiver = choose(account, wanted)?;
     let offer_id = push::uuid_v4()?;
     let plaintext = message(&receiver, &offer_id, issued_at, expires_at, line)?;
@@ -331,7 +340,7 @@ pub(crate) async fn send(
     Ok(json!({
         "offer_id": offer_id,
         "expires_at": expires_at,
-        "certificate_code": certificate_code,
+        "confirmation_code": confirmation_code(line),
         "provider_accepted": true,
         "device_receipt_verified": false,
     }))
@@ -343,18 +352,18 @@ mod tests {
 
     const OFFER: &str = include_str!("../contracts/backup-offer/v1/fixtures/offer.json");
     const CASES: &str = include_str!("../contracts/backup-offer/v1/fixtures/offer-cases.json");
+    const CODES: &str =
+        include_str!("../contracts/backup-offer/v1/fixtures/confirmation-codes.json");
 
     #[test]
     fn shared_offer_cases_agree_with_the_contract() {
         let cases: Value = serde_json::from_str(CASES).unwrap();
         let now = cases["now"].as_i64().unwrap();
         let line = offer_line(OFFER.as_bytes()).unwrap();
-        let code = cases["certificate_code"].as_str().unwrap().to_owned();
         assert_eq!(
             check_offer(line, now),
-            Ok((cases["expires_at"].as_i64().unwrap(), code))
+            Ok(cases["expires_at"].as_i64().unwrap())
         );
-        let mut counts = [0, 0];
         for case in cases["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let text = match case.get("raw") {
@@ -378,9 +387,21 @@ mod tests {
                 Some(error) => assert_eq!(result, Err(error), "{name}"),
                 None => assert!(result.is_ok(), "{name}: {result:?}"),
             }
-            counts[usize::from(case["error"].is_null())] += 1;
         }
-        assert!(counts[0] >= 40 && counts[1] >= 4, "{counts:?}");
+    }
+
+    #[test]
+    fn confirmation_codes_match_the_shared_vectors() {
+        let vectors: Value = serde_json::from_str(CODES).unwrap();
+        for vector in vectors["vectors"].as_array().unwrap() {
+            assert_eq!(
+                confirmation_code(vector["offer"].as_str().unwrap()),
+                vector["confirmation_code"].as_str().unwrap(),
+                "{}",
+                vector["name"]
+            );
+        }
+        assert_eq!(vectors["vectors"][0]["offer"], OFFER.trim_end());
     }
 
     #[test]

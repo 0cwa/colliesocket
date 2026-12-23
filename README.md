@@ -31,14 +31,16 @@ mollysocket -c CONFIG pairing listen-signal --host-label "Home bridge" --qr \
 
 ## Offer a backup to a connected phone
 
-If [Collie Barkup](https://github.com/0cwa/collie-barkup) runs too, a phone that is already connected can get its backup code without a second scan. The phone asks its owner before it connects, and needs a version of Collie that supports this:
+If [Collie Barkup](https://github.com/0cwa/collie-barkup) runs too, a phone that is already connected can get its backup code without a second scan. It needs a version of Collie that supports this, and Barkup must run with `BARKUP_PHONE_PORT=18083` as in [its README](https://github.com/0cwa/collie-barkup#private-phone-pairing):
 
 ```sh
 docker exec barkup /collie-barkup pair create --phone |
   docker exec -i colliesocket mollysocket -c CONFIG backup offer --account-id ACI --stdin
 ```
 
-With several phones, add `--receiver-id`; the error lists the choices. The code is sent once and never stored. `provider_accepted` does not show that the phone received it. If nothing appears, unlock Collie and run the command again. See [the contract](contracts/backup-offer/v1/README.md).
+The phone asks for the `confirmation_code` that the command prints, and connects only when it matches. If this machine is less trusted than the backup server, scan Barkup's QR code instead.
+
+With several phones, add `--receiver-id`; the error lists the choices. The offer is sent once and never stored. `provider_accepted` does not show that the phone received it. If nothing appears, unlock Collie and run the command again. See [the contract](contracts/backup-offer/v1/README.md).
 
 ## Contracts and validation
 

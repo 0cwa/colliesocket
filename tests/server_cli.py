@@ -1502,7 +1502,7 @@ class Harness:
             value["subscription"].update(endpoint=self.provider.origin + path, p256dh=encoded(public),
                                          auth=encoded(auth), instance=f"backup-instance-{number}")
             subscription = value["subscription"]
-            phone = contract.Phone(value["receiver_id"], subscription["instance"],
+            phone = contract.Phone(ACCOUNT, value["receiver_id"], subscription["instance"],
                                    subscription["subscription_epoch"], value["request_id"])
             return value, phone
 
@@ -1521,21 +1521,24 @@ class Harness:
                     and "topic" not in headers, "backup offer does not look like other encrypted pushes")
             return int(headers["ttl"]), self.checker.decrypt(body, private, auth)
 
-        offer, before, sent = line(), self.snapshot(database), self.provider.count
+        # Barkup's full ten minutes, and a CollieSocket clock that is 30 seconds behind.
+        offer, before, sent = line(630), self.snapshot(database), self.provider.count
         result = send(data=offer)
         ttl, plaintext = capture(paths[0], self.private, self.auth)
         now = int(time.time())
-        require(set(result) == {"offer_id", "expires_at", "certificate_code", "provider_accepted",
+        require(set(result) == {"offer_id", "expires_at", "confirmation_code", "provider_accepted",
                                 "device_receipt_verified"}
                 and result["provider_accepted"] is True and result["device_receipt_verified"] is False,
                 "unexpected backup offer output")
         require(295 <= ttl <= 300, "a fresh offer has an unusual provider lifetime")
-        shown = phone.receive(plaintext, now)
-        require(phone.pending["offer_id"] == result["offer_id"]
+        offer_id = phone.receive(plaintext, now)
+        shown = phone.open(offer_id, now)
+        require(offer_id == result["offer_id"]
                 and phone.pending["expires_at"] == result["expires_at"], "output and message differ")
-        require(shown["code"] == result["certificate_code"] and shown["address"] == printed["url"],
-                "phone and server show different backup servers")
-        require(phone.confirm(now).encode() + b"\n" == offer, "Barkup's line changed on the way")
+        require(shown["address"] == printed["url"], "the phone shows a different backup server")
+        require(phone.confirm(offer_id, result["confirmation_code"], now).encode() + b"\n" == offer,
+                "Barkup's line changed on the way")
+        phone.finish("synthetic connection")
         try:
             phone.receive(plaintext, now)
         except contract.Rejected as error:
@@ -1549,12 +1552,14 @@ class Harness:
         self.mark("Barkup's line reaches an independent phone byte for byte;repeats,older phones and the queue get nothing")
 
         send(data=line(60))
-        require(45 <= capture(paths[0], self.private, self.auth)[0] <= 50, "the push can outlive the offer")
+        require(45 <= capture(paths[0], self.private, self.auth)[0] <= 50, "the push lifetime is not bound to the offer")
         with_tunnel = line(tunnel="https://push.example.org").rstrip(b"\n") + b"\r\n"
-        send(data=with_tunnel)
-        phone.receive(capture(paths[0], self.private, self.auth)[1], int(time.time()))
-        require(phone.confirm(int(time.time())).encode() == with_tunnel.rstrip(), "tunnel offer changed")
-        self.mark("provider lifetime ends before the offer;an offer with a tunnel passes unchanged")
+        result, now = send(data=with_tunnel), int(time.time())
+        offer_id = phone.receive(capture(paths[0], self.private, self.auth)[1], now)
+        phone.open(offer_id, now)
+        require(phone.confirm(offer_id, result["confirmation_code"], now).encode() == with_tunnel.rstrip(),
+                "tunnel offer changed")
+        self.mark("provider lifetime follows the offer;an offer with a tunnel passes unchanged")
 
         self.stage = "backup offer refusals"
         refused("offer_expired", data=line(-5))
@@ -1568,14 +1573,14 @@ class Harness:
         refused("no_such_receiver", account="not-an-account")
         refused("account_not_allowed", config=self.make_config(db=str(database), allowed_uuids=[OTHER_ACCOUNT]))
         refused("destination_not_allowed", config=self.make_config(db=str(database), allowed_endpoints=["*"]))
+        database.chmod(0o644)
+        refused("state_unavailable")
+        database.chmod(0o600)
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))  # Bound but not listening: connections are refused.
             closed = f"http://127.0.0.1:{unused.getsockname()[1]}"
             with sqlite3.connect(database) as db:
                 saved = db.execute("SELECT subscription_json FROM push_receivers").fetchone()[0]
-        database.chmod(0o644)
-        refused("state_unavailable")
-        database.chmod(0o600)
                 db.execute("UPDATE push_receivers SET subscription_json=?",
                            (saved.replace(self.provider.origin, closed),))
             refused("provider_unreachable", config=self.make_config(db=str(database), allowed_endpoints=[closed]))
@@ -1618,11 +1623,6 @@ class Harness:
         choices = refused("receiver_id_required")
         require(choices["receivers"] == [{"receiver_id": value["receiver_id"], "label": value["label"]}
                                          for value in (primary, second)], "wrong choices for two phones")
-        send("--receiver-id", second["receiver_id"])
-        plaintext = capture(paths[1], second_key, second_auth)[1]
-        try:
-            phone.receive(plaintext, int(time.time()))
-        except contract.Rejected as error:
         damage = "UPDATE push_receivers SET subscription_json=? WHERE receiver_id=?"
         saved = self.rows("SELECT subscription_json FROM push_receivers WHERE receiver_id=?",
                           (second["receiver_id"],), database)[0][0]
@@ -1631,6 +1631,11 @@ class Harness:
         send("--receiver-id", primary["receiver_id"])
         capture(paths[0], self.private, self.auth)
         self.rows(damage, (saved, second["receiver_id"]), database)
+        send("--receiver-id", second["receiver_id"])
+        plaintext = capture(paths[1], second_key, second_auth)[1]
+        try:
+            phone.receive(plaintext, int(time.time()))
+        except contract.Rejected as error:
             require(str(error) == "receiver_mismatch", "the other phone refused for the wrong reason")
         else:
             raise CheckFailure("a phone accepted another phone's offer")
