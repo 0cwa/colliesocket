@@ -190,6 +190,17 @@ pub fn encrypt_recovery_payload(
         .encrypt_padded(payload_bytes)
         .map_err(|_| "invalid_recovery_payload")
 }
+
+/// Encrypts a checked `backup-offer/v1` message in the same padded transport.
+pub(crate) fn encrypt_backup_offer(
+    message: &[u8],
+    sub: &Subscription,
+) -> Result<Vec<u8>, &'static str> {
+    SubscriptionKeys::from_base64url(&sub.p256dh, &sub.auth)
+        .and_then(|keys| keys.encrypt_padded(message))
+        .map_err(|_| "state_unavailable")
+}
+
 pub async fn drain_once() -> Result<bool, &'static str> {
     let mut store = PushStore::open(config::get_db()).map_err(|e| e.code())?;
     let Some(claim) = store.claim_due(now()).map_err(|e| e.code())? else {

@@ -68,12 +68,14 @@ enum Payload {
     LegacyWake,
 }
 impl Payload {
-    fn validate(&self, ttl: u32) -> Result<()> {
-        let max_ttl = match self {
+    fn max_ttl(&self) -> u32 {
+        match self {
             Self::RecoveryEncrypted(_) => 86_400,
             Self::Encrypted(_) | Self::LegacyWake => 300,
-        };
-        if !(1..=max_ttl).contains(&ttl) {
+        }
+    }
+    fn validate(&self, ttl: u32) -> Result<()> {
+        if !(1..=self.max_ttl()).contains(&ttl) {
             return Err(eyre!(Error::InvalidTtl));
         }
         if let Self::Encrypted(body) | Self::RecoveryEncrypted(body) = self {
@@ -99,6 +101,24 @@ pub async fn post_encrypted_if(
     let payload = Payload::Encrypted(body);
     payload.validate(ttl)?;
     post_configured(url, payload, ttl, current).await
+}
+
+/// Like `post_encrypted_if`, but the provider lifetime also ends at `deadline`,
+/// measured after DNS resolution and the final check.
+pub async fn post_encrypted_until(
+    url: Url,
+    body: Vec<u8>,
+    deadline: i64,
+    current: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<Option<reqwest::Response>> {
+    let payload = Payload::Encrypted(body);
+    let max_ttl = payload.max_ttl();
+    let remaining = deadline.saturating_sub(crate::push::now());
+    if remaining <= 0 {
+        return Err(eyre!("expired"));
+    }
+    let ttl = remaining.clamp(1, max_ttl.into()) as u32;
+    post_configured_at(url, payload, ttl, Some(deadline), current).await
 }
 
 /// Dispatch an already-encrypted remote-control/v1 frame over the same padded
@@ -293,6 +313,7 @@ async fn post_with_guard_at(
     current: impl FnOnce() -> Result<bool, &'static str>,
 ) -> Result<Option<reqwest::Response>> {
     payload.validate(ttl)?;
+    let max_ttl = payload.max_ttl();
     let client = checked_client(&url, explicit_origin.as_ref()).await?;
     let mut request = client
         .post(url)
@@ -321,7 +342,7 @@ async fn post_with_guard_at(
         if fresh_rem <= 0 {
             return Err(eyre!("expired"));
         }
-        let fresh_ttl = fresh_rem.clamp(1, 86_400) as u32;
+        let fresh_ttl = fresh_rem.clamp(1, max_ttl.into()) as u32;
         request.headers_mut().insert(
             reqwest::header::HeaderName::from_static("ttl"),
             reqwest::header::HeaderValue::from_str(&fresh_ttl.to_string())

@@ -5,6 +5,7 @@
 //! this is not yet an embeddable, restartable GUI service API. Keep credential
 //! and configuration modules private while a separate host API is developed.
 
+mod backup_offer;
 mod cli;
 mod compact_offer;
 mod config;

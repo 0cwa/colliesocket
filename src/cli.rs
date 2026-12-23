@@ -6,6 +6,7 @@ use vapid::VapidCommand;
 use crate::cli::{connection::ConnectionCommand, test::TestCommand};
 use crate::config;
 
+mod backup;
 mod connection;
 mod enrollment;
 mod pairing;
@@ -54,6 +55,11 @@ enum Command {
     Push {
         #[command(subcommand)]
         command: push::PushCommand,
+    },
+    /// Offer a Collie Barkup backup to a phone that is already connected.
+    Backup {
+        #[command(subcommand)]
+        command: backup::BackupCommand,
     },
     /// Relay-only remote-control/v1 dispatch and status.
     Recovery {
@@ -222,6 +228,9 @@ pub async fn cli() {
         }
         Command::Pairing { command } => print_result(pairing::run(command).await.map_err(|e| e.0)),
         Command::Push { command } => print_result(push::run(command).await),
+        Command::Backup { command } => {
+            print_outcome(backup::run(command).await.map_err(|failure| failure.json()))
+        }
         Command::Recovery { command } => print_result(recovery::run(command).await),
         Command::Remote { command } => print_result(remote::run(command).await),
         Command::Migrate {} => print_result(
@@ -238,10 +247,14 @@ pub async fn cli() {
 }
 
 pub fn print_result(result: Result<serde_json::Value, &'static str>) {
+    print_outcome(result.map_err(|code| serde_json::json!({"error":code})));
+}
+
+fn print_outcome(result: Result<serde_json::Value, serde_json::Value>) {
     match result {
         Ok(value) => println!("{value}"),
-        Err(code) => {
-            eprintln!("{}", serde_json::json!({"error":code}));
+        Err(error) => {
+            eprintln!("{error}");
             std::process::exit(1);
         }
     }
