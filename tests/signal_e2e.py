@@ -30,7 +30,7 @@ from fake_signal import (
 from server_cli import (
     ACCOUNT, ENDPOINT_PATH, NOT_RUN, OTHER_ACCOUNT, PASSWORD, ROOT, CheckFailure, Harness, Provider,
     compact, encoded, fresh_port, private_file, require,
-    load_remote_contract,
+    load_contract,
 )
 
 PAIR_FRAME_PREFIX = b"COLLIESOCKET-PAIR\0\x01"
@@ -576,7 +576,7 @@ class SignalHarness(Harness):
 
     def remote_offer_over_signal(self, signal, revoked, receiver):
         """The running worker pairs a phone from Signal and then needs only its own address."""
-        contract = load_remote_contract()
+        contract = load_contract("remote-control/v2")
         owner = contract.Owner(bytes([97] * 32))
         path = "/SYNTHETIC-REMOTE-SIGNAL"
         offer = self.remote_offer(contract, path, 1)
