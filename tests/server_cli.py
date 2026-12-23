@@ -1587,10 +1587,22 @@ class Harness:
                     "a refused offer was repeated or its status hidden")
             self.provider.take()
         require(self.snapshot(database) == before, "a refused offer changed the database")
-        for arguments in (("--account-id", ACCOUNT), ("--account-id", ACCOUNT, "--stdin", line().decode())):
-            result = subprocess.run([str(self.binary), "--config", str(config), "backup", "offer", *arguments],
+        text, account = line().decode().strip(), ("--account-id", ACCOUNT)
+        for arguments in (("backup", "offer", *account), ("backup", "offer", *account, "--stdin", text),
+                          ("backup", "offer", *account, f"--stdin={text}"), ("backup", "offer", *account, "--offer", text),
+                          ("backup", text), ("ba", "off", text), ("backup", "offer", printed["token"]), (text,),
+                          ("backups", text), ("push", "drain", text)):
+            result = subprocess.run([str(self.binary), "--config", str(config), *arguments],
                                     input=b"", capture_output=True, env=self.env, timeout=15, check=False)
-            require(result.returncode == 2, "an offer was accepted outside standard input")
+            require(result.returncode == 2 and not result.stdout, "an offer was accepted outside standard input")
+            require(b"standard input only" in result.stderr, "a misplaced offer has no explanation")
+            for secret in (printed["token"], printed["url"], printed["certificate"][:40]):
+                require(secret.encode() not in result.stdout + result.stderr, "a misplaced offer was repeated")
+        for arguments in (("push", "SYNTHETIC-TYPO"), ("backup", "offer", "--help")):
+            result = subprocess.run([str(self.binary), *arguments], input=b"", capture_output=True, env=self.env,
+                                    timeout=15, check=False)
+            require(b"SYNTHETIC-TYPO" in result.stderr or b"--receiver-id" in result.stdout,
+                    "ordinary usage errors or help changed")
         self.mark("expired,invalid,oversized and misdirected offers are never sent;provider refusals are reported once and change nothing")
 
         self.stage = "backup offer receiver selection"

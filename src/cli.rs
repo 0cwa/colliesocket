@@ -192,8 +192,27 @@ fn application_log_builder(
     builder
 }
 
+/// Whether a call that cannot be parsed may contain a backup offer. clap repeats
+/// unexpected arguments, so its message must not be printed then.
+fn backup_argument(argument: &std::ffi::OsStr) -> bool {
+    let argument = argument.to_string_lossy();
+    // clap also accepts the start of a command name.
+    (!argument.is_empty() && "backup".starts_with(&*argument))
+        || argument.contains("collie_barkup_pairing")
+}
+
 pub async fn cli() {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr()
+            && env::args_os()
+                .skip(1)
+                .any(|argument| backup_argument(&argument))
+        {
+            eprintln!("{}", backup::USAGE_ERROR);
+            std::process::exit(2);
+        }
+        error.exit()
+    });
     let default_level = match &cli.command {
         Command::Server {} | Command::Vapid { .. } => log::LevelFilter::Error,
         _ => log::LevelFilter::Info,

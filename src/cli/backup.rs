@@ -5,6 +5,15 @@ use crate::{
 use clap::Subcommand;
 use serde_json::Value;
 
+/// Printed for every malformed call instead of clap's message, which would repeat
+/// an offer that was passed as an argument.
+pub const USAGE_ERROR: &str = "error: invalid arguments for `backup`; they are not repeated here
+
+Usage: mollysocket backup offer --account-id ACCOUNT [--receiver-id RECEIVER] --stdin
+
+The offer is read from standard input only. If you passed one as an argument,
+other users of this computer may have seen it: create a new offer.";
+
 /// Collie Barkup pairing for phones that are already connected (`backup-offer/v1`).
 #[derive(Subcommand)]
 pub enum BackupCommand {
