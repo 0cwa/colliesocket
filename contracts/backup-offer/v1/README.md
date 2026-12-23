@@ -234,6 +234,7 @@ confirmation counts only for the exact `offer` on screen, identified by its
    network. Locking the app, or a change of account or receiver, cancels it.
    Each confirmation starts a new **attempt** with its own handle, kept until the
    new connection is stored. Cancelling an attempt ends its handle under the lock.
+   Changing back to the earlier account or receiver does not bring it back.
 5. Keep the existing backup connection until Barkup has accepted the new token.
    Then replace it only if this attempt's handle is still the current one, the app
    is unlocked and the account and receiver are still the same. Otherwise discard

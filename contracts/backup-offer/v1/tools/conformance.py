@@ -178,6 +178,12 @@ class Phone:
         self.locked = True
         self.forget()
 
+    def change_owner(self, account=None, **identity):
+        """A new account, receiver or import, under the same lock. It cancels everything."""
+        self.account = account or self.account
+        self.identity.update(identity)
+        self.forget()
+
     def current(self, offer_id, now):
         """The pending offer, if it is this one and may still be used."""
         message = self.pending
@@ -323,17 +329,26 @@ def phone_states(base, line, identity, now):
     refuse("locked", "locked app", phone.receive, message(2)[1], now)
     phone.locked = False
     refuse("nothing_to_confirm", "request kept across a lock", phone.confirm, first, number, now)
-    for change_owner in (lambda phone: phone.identity.update(subscription_epoch=2 ** 40),
-                         lambda phone: setattr(phone, "account", "another account")):
+    epoch = base["subscription_epoch"]
+    for changed, restored in (({"subscription_epoch": epoch + 1}, {"subscription_epoch": epoch}),
+                              ({"account": "another account"}, {"account": "account"})):
         phone, first = showing()
-        change_owner(phone)
-        refuse("receiver_mismatch", "owner changed before confirmation", phone.confirm, first, number, now)
+        phone.change_owner(**changed)
+        refuse("nothing_to_confirm", "owner changed before confirmation", phone.confirm, first, number, now)
         phone, first = showing()
         phone.backup = "old connection"
-        attempt, _ = phone.confirm(first, number, now)
-        change_owner(phone)
-        refuse("pairing_cancelled", "owner changed while pairing", phone.finish, attempt, "new connection")
+        cancelled, _ = phone.confirm(first, number, now)
+        phone.change_owner(**changed)
+        refuse("pairing_cancelled", "owner changed while pairing", phone.finish, cancelled, "first server")
+        phone.change_owner(**restored)
+        refuse("pairing_cancelled", "owner changed and restored", phone.finish, cancelled, "first server")
+        second = phone.receive(message(2)[1], now)
+        phone.open(second, now)
+        attempt, _ = phone.confirm(second, number, now)
+        refuse("pairing_cancelled", "late answer after a restored owner", phone.finish, cancelled, "first server")
         assert phone.backup == "old connection"
+        phone.finish(attempt, "second server")
+        assert phone.backup == "second server"
     phone, first = showing()
     cancelled, _ = phone.confirm(first, number, now)
     phone.lock()
