@@ -6239,6 +6239,55 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_or_revoked_receiver_is_no_longer_current() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut value: crate::receiver_enrollment::ReceiverEnrollment = serde_json::from_str(
+            include_str!("../contracts/encrypted-push/v4/fixtures/bridge.json"),
+        )
+        .unwrap();
+        store.enroll_receiver(&value, NOW).unwrap();
+        let account = value.account_id.clone();
+        let chosen = store
+            .active_receivers(&account, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(store.is_current(&account, &chosen).unwrap());
+        assert!(!store.is_current("another-account", &chosen).unwrap());
+
+        value.request_id = "f0000000-0000-4000-8000-000000000099".into();
+        value.import_seq += 1;
+        value.subscription.subscription_epoch += 1;
+        value.control_key = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8".into();
+        store.enroll_receiver(&value, NOW).unwrap();
+        assert!(!store.is_current(&account, &chosen).unwrap());
+
+        let replacement = store
+            .active_receivers(&account, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(store.is_current(&account, &replacement).unwrap());
+        for (stop, restore) in [
+            (
+                "UPDATE connections SET forbidden=1",
+                "UPDATE connections SET forbidden=0",
+            ),
+            (
+                "UPDATE push_receivers SET state='stale'",
+                "UPDATE push_receivers SET state='active'",
+            ),
+        ] {
+            store.db.execute_batch(stop).unwrap();
+            assert!(!store.is_current(&account, &replacement).unwrap(), "{stop}");
+            store.db.execute_batch(restore).unwrap();
+            assert!(store.is_current(&account, &replacement).unwrap());
+        }
+        store.revoke_receiver(&account, &value.receiver_id).unwrap();
+        assert!(!store.is_current(&account, &replacement).unwrap());
+    }
+    #[test]
     fn schema_seven_preserves_native_bridge_identity_and_pending_receiver_event() {
         let dir = TestDir::new();
         let mut store = dir.store();

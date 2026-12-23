@@ -582,6 +582,74 @@ fn is_enrolled(db: &Connection, account: &str) -> Result<bool> {
     )?)
 }
 
+/// A v4 receiver that may get an encrypted push now.
+pub(crate) struct ActiveReceiver {
+    pub receiver_id: String,
+    pub label: Option<String>,
+    pub import_id: String,
+    pub generation: String,
+    pub subscription: Subscription,
+}
+
+impl PushStore {
+    /// All of them, or only the named one. A damaged row counts only if it is asked for.
+    pub(crate) fn active_receivers(
+        &self,
+        account: &str,
+        receiver: Option<&str>,
+    ) -> Result<Vec<ActiveReceiver>> {
+        let mut statement = self.db.prepare(
+            "SELECT r.receiver_id,r.label,r.import_id,r.generation,r.subscription_json
+             FROM push_receivers r JOIN connections c ON c.uuid=r.account_id
+             WHERE r.account_id=?1 AND (?2 IS NULL OR r.receiver_id=?2)
+               AND r.state='active' AND c.forbidden=0 ORDER BY r.receiver_id",
+        )?;
+        let mut rows = statement.query(params![account, receiver])?;
+        let mut receivers = Vec::new();
+        while let Some(row) = rows.next()? {
+            let subscription: Subscription = serde_json::from_str(&row.get::<_, String>(4)?)?;
+            subscription.validate()?;
+            if subscription.event_version() != 4 {
+                return Err(StoreError::StateUnavailable);
+            }
+            receivers.push(ActiveReceiver {
+                receiver_id: row.get(0)?,
+                label: row.get(1)?,
+                import_id: row.get(2)?,
+                generation: row.get(3)?,
+                subscription,
+            });
+        }
+        Ok(receivers)
+    }
+
+    /// The generation changes with every new key, address, epoch or revocation.
+    pub(crate) fn is_current(&self, account: &str, receiver: &ActiveReceiver) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM push_receivers r JOIN connections c ON c.uuid=r.account_id
+             WHERE r.account_id=?1 AND r.receiver_id=?2 AND r.generation=?3
+               AND r.state='active' AND c.forbidden=0)",
+            params![account, receiver.receiver_id, receiver.generation],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Why no active receiver matched: whether a v4 receiver (the named one, if
+    /// any) is registered at all, and whether the account is.
+    pub(crate) fn inactive_receiver(
+        &self,
+        account: &str,
+        receiver: Option<&str>,
+    ) -> Result<(bool, bool)> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM push_receivers WHERE account_id=?1 AND (?2 IS NULL OR receiver_id=?2)),
+                    EXISTS(SELECT 1 FROM connections WHERE uuid=?1)",
+            params![account, receiver],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+}
+
 pub(crate) struct ReceiverControl {
     pub subscription: Subscription,
     pub key: String,

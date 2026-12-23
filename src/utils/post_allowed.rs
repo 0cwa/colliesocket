@@ -65,18 +65,23 @@ impl Resolve for ResolveNothing {
 enum Payload {
     Encrypted(Vec<u8>),
     RecoveryEncrypted(Vec<u8>),
+    BackupOffer(Vec<u8>),
     LegacyWake,
 }
 impl Payload {
-    fn validate(&self, ttl: u32) -> Result<()> {
-        let max_ttl = match self {
+    fn max_ttl(&self) -> u32 {
+        match self {
             Self::RecoveryEncrypted(_) => 86_400,
-            Self::Encrypted(_) | Self::LegacyWake => 300,
-        };
-        if !(1..=max_ttl).contains(&ttl) {
+            Self::Encrypted(_) | Self::BackupOffer(_) | Self::LegacyWake => 300,
+        }
+    }
+    fn validate(&self, ttl: u32) -> Result<()> {
+        if !(1..=self.max_ttl()).contains(&ttl) {
             return Err(eyre!(Error::InvalidTtl));
         }
-        if let Self::Encrypted(body) | Self::RecoveryEncrypted(body) = self {
+        if let Self::Encrypted(body) | Self::RecoveryEncrypted(body) | Self::BackupOffer(body) =
+            self
+        {
             if body.len() != 4096
                 || body[16..20] != 4096_u32.to_be_bytes()
                 || body[20] != 65
@@ -99,6 +104,24 @@ pub async fn post_encrypted_if(
     let payload = Payload::Encrypted(body);
     payload.validate(ttl)?;
     post_configured(url, payload, ttl, current).await
+}
+
+/// Sends a one-time offer at most once. The provider lifetime also ends at
+/// `deadline`, measured after DNS resolution and the final check.
+pub async fn post_backup_offer(
+    url: Url,
+    body: Vec<u8>,
+    deadline: i64,
+    current: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<Option<reqwest::Response>> {
+    let payload = Payload::BackupOffer(body);
+    let max_ttl = payload.max_ttl();
+    let remaining = deadline.saturating_sub(crate::push::now());
+    if remaining <= 0 {
+        return Err(eyre!("expired"));
+    }
+    let ttl = remaining.clamp(1, max_ttl.into()) as u32;
+    post_configured_at(url, payload, ttl, Some(deadline), current).await
 }
 
 /// Dispatch an already-encrypted remote-control/v1 frame over the same padded
@@ -208,13 +231,22 @@ fn validate_destination(url: &Url, allowed: Option<&Origin>) -> Result<u16> {
     }
 }
 
-async fn checked_client(url: &Url, allowed: Option<&Origin>) -> Result<reqwest::Client> {
+async fn client_builder(
+    url: &Url,
+    allowed: Option<&Origin>,
+    payload: &Payload,
+) -> Result<reqwest::ClientBuilder> {
     let port = validate_destination(url, allowed)?;
     let mut builder = reqwest::ClientBuilder::new()
         .no_proxy()
         .redirect(Policy::none())
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(REQUEST_TIMEOUT);
+    if matches!(payload, Payload::BackupOffer(_)) {
+        // By default reqwest repeats a request that an HTTP/2 server refused,
+        // which would skip the final receiver check.
+        builder = builder.retry(reqwest::retry::never());
+    }
     if !is_explicit_origin(url, allowed) {
         let addresses = url.resolve_allowed().await?;
         builder = pin_to(
@@ -224,7 +256,7 @@ async fn checked_client(url: &Url, allowed: Option<&Origin>) -> Result<reqwest::
             &addresses,
         )?;
     }
-    builder.build().map_err(|_| eyre!(Error::ClientUnavailable))
+    Ok(builder)
 }
 
 /// Connects `host` only to the checked addresses; every other name fails closed,
@@ -293,13 +325,19 @@ async fn post_with_guard_at(
     current: impl FnOnce() -> Result<bool, &'static str>,
 ) -> Result<Option<reqwest::Response>> {
     payload.validate(ttl)?;
-    let client = checked_client(&url, explicit_origin.as_ref()).await?;
+    let max_ttl = payload.max_ttl();
+    let client = client_builder(&url, explicit_origin.as_ref(), &payload)
+        .await?
+        .build()
+        .map_err(|_| eyre!(Error::ClientUnavailable))?;
     let mut request = client
         .post(url)
         .header("TTL", ttl)
         .header("Urgency", "normal");
     request = match payload {
-        Payload::Encrypted(body) | Payload::RecoveryEncrypted(body) => request
+        Payload::Encrypted(body)
+        | Payload::RecoveryEncrypted(body)
+        | Payload::BackupOffer(body) => request
             .header("Content-Type", "application/octet-stream")
             .header("Content-Encoding", "aes128gcm")
             .body(body),
@@ -321,7 +359,7 @@ async fn post_with_guard_at(
         if fresh_rem <= 0 {
             return Err(eyre!("expired"));
         }
-        let fresh_ttl = fresh_rem.clamp(1, 86_400) as u32;
+        let fresh_ttl = fresh_rem.clamp(1, max_ttl.into()) as u32;
         request.headers_mut().insert(
             reqwest::header::HeaderName::from_static("ttl"),
             reqwest::header::HeaderValue::from_str(&fresh_ttl.to_string())
@@ -442,7 +480,10 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
         str::FromStr,
-        sync::mpsc,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
         thread,
     };
     fn encrypted_fixture() -> Vec<u8> {
@@ -660,6 +701,62 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:?}").contains("unpinned_destination"));
     }
+    /// An HTTP/2 server without TLS that refuses every request as not processed.
+    fn refusing_http2_server() -> (Url, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, counter) = (stream.unwrap(), counter.clone());
+                thread::spawn(move || -> std::io::Result<()> {
+                    stream.read_exact(&mut [0; 24])?; // connection preface
+                    stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])?; // SETTINGS
+                    loop {
+                        let mut head = [0; 9];
+                        stream.read_exact(&mut head)?;
+                        let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                        stream.read_exact(&mut vec![0; length as usize])?;
+                        match (head[3], head[4]) {
+                            (1, _) => {
+                                counter.fetch_add(1, Ordering::SeqCst);
+                                let mut reset = vec![0, 0, 4, 3, 0];
+                                reset.extend(&head[5..9]);
+                                reset.extend([0, 0, 0, 7]); // REFUSED_STREAM
+                                stream.write_all(&reset)?;
+                            }
+                            (4, 0) => stream.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0])?,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    #[tokio::test]
+    async fn only_a_backup_offer_is_never_repeated_by_the_http_client() {
+        let sent = |payload: Payload| async move {
+            let (url, requests) = refusing_http2_server();
+            client_builder(&url, Some(&url.origin()), &payload)
+                .await
+                .unwrap()
+                .http2_prior_knowledge()
+                .build()
+                .unwrap()
+                .post(url)
+                .body("x")
+                .send()
+                .await
+                .unwrap_err();
+            requests.load(Ordering::SeqCst)
+        };
+        assert_eq!(sent(Payload::BackupOffer(encrypted_fixture())).await, 1);
+        assert!(sent(Payload::Encrypted(encrypted_fixture())).await > 1);
+    }
+
     #[test]
     fn validates_frame_budget_ttl_and_fixed_legacy_payload() {
         let frame = encrypted_fixture();

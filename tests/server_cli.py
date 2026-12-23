@@ -63,9 +63,9 @@ def compact(value):
     return json.dumps(value, separators=(",", ":")).encode()
 
 
-def load_remote_contract():
+def load_contract(name):
     spec = importlib.util.spec_from_file_location(
-        "remote_control_v2", ROOT / "contracts/remote-control/v2/tools/conformance.py")
+        name.replace("/", "_"), ROOT / f"contracts/{name}/tools/conformance.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -1382,7 +1382,7 @@ class Harness:
 
     def remote_erase(self):
         self.stage = "remote lock and erase without a Signal account"
-        contract = load_remote_contract()
+        contract = load_contract("remote-control/v2")
         owner = contract.Owner(bytes([97] * 32))
         require(self.rows("SELECT count(*) FROM connections") == [(0,)], "this stage needs an unlinked account")
         first_path, second_path = "/SYNTHETIC-REMOTE-A", "/SYNTHETIC-REMOTE-B"
@@ -1460,6 +1460,230 @@ class Harness:
                 "remote commands printed an address or pairing secret")
         self.mark("removal is final and remote output has no address or pairing secret")
 
+    def backup_offer(self):
+        from cryptography.hazmat.primitives.asymmetric import ec, x25519
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        self.stage = "backup offer to one connected phone"
+        contract, pairing = load_contract("backup-offer/v1"), load_contract("pairing/v1")
+        fixtures = ROOT / "contracts/encrypted-push/v4/fixtures"
+        state = self.directory / "backup-state"
+        database = state / "state.db"
+        config = self.make_config(db=str(database),
+                                  vapid_privkey="DSqYuWchrB6yIMYJtidvqANeRQic4uWy34afzZRsZnI")
+        first_output = len(self.outputs)
+        template = (ROOT / "contracts/backup-offer/v1/fixtures/offer.json").read_text()
+        printed = json.loads(template)
+
+        def line(lifetime=590, **changes):
+            """Barkup's real output with a new expiry time."""
+            expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + lifetime))
+            if changes:
+                return compact({**printed, "expires_at": expires, **changes}) + b"\n"
+            return template.replace(printed["expires_at"], expires).encode()
+
+        def send(*arguments, data=None, config=config, account=ACCOUNT, **options):
+            return self.cli("backup", "offer", "--account-id", account, *arguments, "--stdin",
+                            data=line() if data is None else data, config=config, **options)
+
+        def refused(code, *arguments, **options):
+            """Nothing may be sent, and nothing may change."""
+            sent, before = self.provider.count, self.snapshot(database)
+            error = send(*arguments, error=code, **options)
+            require(self.provider.count == sent, f"{code}: a push was sent")
+            require(self.snapshot(database) == before, f"{code}: the database changed")
+            return error
+
+        def receiver(source, number, path, private, auth):
+            value = json.loads((fixtures / f"{source}.json").read_text())
+            public = private.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+            value.update(receiver_id=identifier(700 + number), request_id=identifier(710 + number),
+                         control_key=encoded(bytes([150 + number] * 32)), label=f"Backup phone {number}")
+            value["subscription"].update(endpoint=self.provider.origin + path, p256dh=encoded(public),
+                                         auth=encoded(auth), instance=f"backup-instance-{number}")
+            subscription = value["subscription"]
+            phone = contract.Phone(ACCOUNT, value["receiver_id"], subscription["instance"],
+                                   subscription["subscription_epoch"], value["request_id"])
+            return value, phone
+
+        paths = ["/SYNTHETIC-BACKUP-PATH-1", "/SYNTHETIC-BACKUP-PATH-2"]
+        second_key, second_auth = ec.generate_private_key(ec.SECP256R1()), bytes([91] * 16)
+        primary, phone = receiver("bridge", 1, paths[0], self.private, self.auth)
+        second, second_phone = receiver("receiver", 2, paths[1], second_key, second_auth)
+        self.import_value(primary, config=config)
+        self.cli("push", "drain", "--once", config=config)
+        self.provider.take()
+
+        def capture(path, private, auth):
+            observed, headers, body = self.provider.take()
+            require(observed == path and len(body) == 4096, "backup offer used the wrong address or size")
+            require(headers["content-encoding"] == "aes128gcm" and headers["urgency"] == "normal"
+                    and "topic" not in headers, "backup offer does not look like other encrypted pushes")
+            return int(headers["ttl"]), self.checker.decrypt(body, private, auth)
+
+        # Barkup's full ten minutes, and a CollieSocket clock that is 30 seconds behind.
+        offer, before, sent = line(630), self.snapshot(database), self.provider.count
+        result = send(data=offer)
+        ttl, plaintext = capture(paths[0], self.private, self.auth)
+        now = int(time.time())
+        require(set(result) == {"offer_id", "expires_at", "confirmation_code", "provider_accepted",
+                                "device_receipt_verified"}
+                and result["provider_accepted"] is True and result["device_receipt_verified"] is False,
+                "unexpected backup offer output")
+        require(295 <= ttl <= 300, "a fresh offer has an unusual provider lifetime")
+        offer_id = phone.receive(plaintext, now)
+        shown = phone.open(offer_id, now)
+        require(offer_id == result["offer_id"]
+                and phone.pending["expires_at"] == result["expires_at"], "output and message differ")
+        require(shown["address"] == printed["url"], "the phone shows a different backup server")
+        attempt, received = phone.confirm(offer_id, result["confirmation_code"], now)
+        require(received.encode() + b"\n" == offer, "Barkup's line changed on the way")
+        phone.finish(attempt, "synthetic connection")
+        try:
+            phone.receive(plaintext, now)
+        except contract.Rejected as error:
+            require(str(error) == "duplicate", "repeated push was refused for the wrong reason")
+        else:
+            raise CheckFailure("a repeated push asked the owner again")
+        require(contract.rejected_by_v4(plaintext), "an older phone would accept the message as an event")
+        require(self.snapshot(database) == before and self.provider.count == sent + 1,
+                "one offer changed the database or was sent more than once")
+        require(self.cli("push", "drain", "--once", config=config) == {"processed": False}, "the offer was queued")
+        self.mark("Barkup's line reaches an independent phone byte for byte;repeats,older phones and the queue get nothing")
+
+        send(data=line(60))
+        require(45 <= capture(paths[0], self.private, self.auth)[0] <= 50, "the push lifetime is not bound to the offer")
+        with_tunnel = line(tunnel="https://push.example.org").rstrip(b"\n") + b"\r\n"
+        result, now = send(data=with_tunnel), int(time.time())
+        offer_id = phone.receive(capture(paths[0], self.private, self.auth)[1], now)
+        phone.open(offer_id, now)
+        require(phone.confirm(offer_id, result["confirmation_code"], now)[1].encode() == with_tunnel.rstrip(),
+                "tunnel offer changed")
+        self.mark("provider lifetime follows the offer;an offer with a tunnel passes unchanged")
+
+        self.stage = "backup offer refusals"
+        refused("offer_expired", data=line(-5))
+        refused("offer_expired", data=line(9))
+        for data in (b"", b"[]", line(700), line() * 2, line(url="http://192.168.1.10:18083"),
+                     line(note="x"), compact({key: printed[key] for key in ("url", "token")})):
+            refused("invalid_offer", data=data)
+        refused("offer_too_large", data=b"{" + b" " * 4096 + b"}")
+        refused("no_such_receiver", account=OTHER_ACCOUNT)
+        refused("no_such_receiver", "--receiver-id", second["receiver_id"])
+        refused("no_such_receiver", account="not-an-account")
+        refused("account_not_allowed", config=self.make_config(db=str(database), allowed_uuids=[OTHER_ACCOUNT]))
+        refused("destination_not_allowed", config=self.make_config(db=str(database), allowed_endpoints=["*"]))
+        database.chmod(0o644)
+        refused("state_unavailable")
+        database.chmod(0o600)
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))  # Bound but not listening: connections are refused.
+            closed = f"http://127.0.0.1:{unused.getsockname()[1]}"
+            with sqlite3.connect(database) as db:
+                saved = db.execute("SELECT subscription_json FROM push_receivers").fetchone()[0]
+                db.execute("UPDATE push_receivers SET subscription_json=?",
+                           (saved.replace(self.provider.origin, closed),))
+            refused("provider_unreachable", config=self.make_config(db=str(database), allowed_endpoints=[closed]))
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE push_receivers SET subscription_json=?", (saved,))
+        before = self.snapshot(database)
+        for status in (302, 400, 401, 404, 410, 429, 503):
+            self.provider.statuses.put(status)
+            sent = self.provider.count
+            error = send(error="provider_refused")
+            require(error["http_status"] == status and self.provider.count == sent + 1,
+                    "a refused offer was repeated or its status hidden")
+            self.provider.take()
+        require(self.snapshot(database) == before, "a refused offer changed the database")
+        text, account = line().decode().strip(), ("--account-id", ACCOUNT)
+        escaped = text.replace("collie_barkup_pairing", "collie\\u005fbarkup_pairing")
+        require(escaped != text and json.loads(escaped) == json.loads(text), "the escaped offer is not the same offer")
+        for arguments in (("backup", "offer", *account), ("backup", "offer", *account, "--stdin", text),
+                          ("backup", "offer", *account, f"--stdin={text}"), ("backup", "offer", *account, "--offer", text),
+                          ("backup", text), ("ba", "off", text), ("backup", "offer", printed["token"]), (text,),
+                          ("backups", text), ("push", "drain", text), (escaped,), ("push", f"--offer={escaped}")):
+            result = subprocess.run([str(self.binary), "--config", str(config), *arguments],
+                                    input=b"", capture_output=True, env=self.env, timeout=15, check=False)
+            require(result.returncode == 2 and not result.stdout, "an offer was accepted outside standard input")
+            require(b"standard input only" in result.stderr, "a misplaced offer has no explanation")
+            for secret in (printed["token"], printed["url"], printed["certificate"][:40]):
+                require(secret.encode() not in result.stdout + result.stderr, "a misplaced offer was repeated")
+        for arguments in (("push", "SYNTHETIC-TYPO"), ("backup", "offer", "--help")):
+            result = subprocess.run([str(self.binary), *arguments], input=b"", capture_output=True, env=self.env,
+                                    timeout=15, check=False)
+            require(b"SYNTHETIC-TYPO" in result.stderr or b"--receiver-id" in result.stdout,
+                    "ordinary usage errors or help changed")
+        self.mark("expired,invalid,oversized and misdirected offers are never sent;provider refusals are reported once and change nothing")
+
+        self.stage = "backup offer receiver selection"
+        invite = self.cli("pairing", "create", "--host-label", "Backup lab", "--intent", "add_receiver",
+                          "--account-id", ACCOUNT, config=config)
+        request = pairing.seal_request(invite, x25519.X25519PrivateKey.generate(), os.urandom(12), compact(second))
+        self.cli("pairing", "submit", "--stdin", data=compact(request), config=config)
+        self.cli("push", "drain", "--once", config=config)
+        self.provider.take()
+        choices = refused("receiver_id_required")
+        require(choices["receivers"] == [{"receiver_id": value["receiver_id"], "label": value["label"]}
+                                         for value in (primary, second)], "wrong choices for two phones")
+        damage = "UPDATE push_receivers SET subscription_json=? WHERE receiver_id=?"
+        saved = self.rows("SELECT subscription_json FROM push_receivers WHERE receiver_id=?",
+                          (second["receiver_id"],), database)[0][0]
+        self.rows(damage, ("{}", second["receiver_id"]), database)
+        refused("state_unavailable", "--receiver-id", second["receiver_id"])
+        send("--receiver-id", primary["receiver_id"])
+        capture(paths[0], self.private, self.auth)
+        self.rows(damage, (saved, second["receiver_id"]), database)
+        send("--receiver-id", second["receiver_id"])
+        plaintext = capture(paths[1], second_key, second_auth)[1]
+        try:
+            phone.receive(plaintext, int(time.time()))
+        except contract.Rejected as error:
+            require(str(error) == "receiver_mismatch", "the other phone refused for the wrong reason")
+        else:
+            raise CheckFailure("a phone accepted another phone's offer")
+        second_phone.receive(plaintext, int(time.time()))
+        self.cli("enrollment", "revoke", "--account-id", ACCOUNT, "--receiver-id", second["receiver_id"], config=config)
+        refused("receiver_inactive", "--receiver-id", second["receiver_id"])
+        send()
+        capture(paths[0], self.private, self.auth)
+        for table, column, value, restored in (("push_receivers", "state", "stale", "active"),
+                                               ("push_receivers", "state", "provider_rejected", "active"),
+                                               ("connections", "forbidden", 1, 0)):
+            where = f" WHERE {column}!='revoked'"
+            self.rows(f"UPDATE {table} SET {column}=?{where}", (value,), database)
+            refused("receiver_inactive")
+            self.rows(f"UPDATE {table} SET {column}=?{where}", (restored,), database)
+        older = ["v1/fixtures/enrollment-valid", "v2/fixtures/enrollment-keyed", "v3/fixtures/enrollment-keyed-v3"]
+        for index, source in enumerate(older):
+            value = json.loads((ROOT / f"contracts/encrypted-push/{source}.json").read_text())
+            value["account_id"] = identifier(720 + index)
+            value["subscription"]["endpoint"] = self.provider.origin + "/SYNTHETIC-OLDER"
+            self.import_value(value, config=config)
+            refused("receiver_not_encrypted_v4", account=value["account_id"])
+        legacy = self.make_config(db=str(database), legacy_wake_until=int(time.time()) + 60)
+        self.cli("connection", "add", LEGACY_ACCOUNT, "2", PASSWORD, self.provider.origin + ENDPOINT_PATH, config=legacy)
+        self.provider.take()
+        refused("receiver_not_encrypted_v4", account=LEGACY_ACCOUNT, config=legacy)
+        molly = self.make_config(db=str(database), molly_primary=True, allowed_uuids=[OTHER_ACCOUNT])
+        self.cli("connection", "import-molly", config=molly, data=(
+            f"connection add {OTHER_ACCOUNT} 2 {PASSWORD} {self.provider.origin}{ENDPOINT_PATH}").encode())
+        self.provider.take()
+        refused("receiver_not_encrypted_v4", account=OTHER_ACCOUNT, config=molly)
+        self.mark("one phone is chosen,two must be named;revoked,stale,rejected,older encrypted,plaintext and Molly routes are refused")
+
+        self.stage = "backup offer secrets"
+        secrets = [printed["token"], printed["certificate"][:40], *paths, primary["password"],
+                   primary["subscription"]["auth"], primary["control_key"], printed["url"]]
+        written = b"\n".join(self.outputs[first_output:])
+        stored = b"".join(path.read_bytes() for path in state.iterdir())
+        require(b"collie_barkup_pairing" not in written + stored, "part of an offer was printed or stored")
+        for secret in secrets:
+            require(secret.encode() not in written, "backup offer output or trace log contains a secret")
+        for secret in secrets[:2]:
+            require(secret.encode() not in stored, "the database contains part of an offer")
+        require([path.name for path in state.iterdir()] == [database.name], "an extra state file was left behind")
+        self.mark("trace logs,errors,output and state files contain no part of an offer,address or key")
+
     def run(self):
         self.enrollment_status()
         self.migrations()
@@ -1475,6 +1699,7 @@ class Harness:
         self.redaction_and_removal()
         self.remote_erase()
         self.receiver_fanout()
+        self.backup_offer()
 
 
 def main():

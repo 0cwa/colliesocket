@@ -36,6 +36,7 @@ jobs:
         run: python3 contracts/encrypted-push/v2/tools/conformance.py
       - run: python3 contracts/encrypted-push/v3/tools/conformance.py
       - run: python3 contracts/remote-control/v2/tools/conformance.py
+      - run: python3 contracts/backup-offer/v1/tools/conformance.py
       - name: QR pairing v1 conformance
         run: python3 contracts/pairing/v1/tools/conformance.py
       - name: Clippy for the push crate, tests and fixture generator

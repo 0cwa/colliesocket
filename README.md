@@ -29,9 +29,22 @@ mollysocket -c CONFIG pairing listen-signal --host-label "Home bridge" --qr \
 
 `enrollment status` shows the account ID. Without Signal, use `pairing create --qr` and then `pairing submit --stdin`. In a container, run these through `exec` with a terminal (leave out `-T`), so that the width can be read and Ctrl-C cancels. See [what `--qr` draws](docs/signal-pairing-transport-interface.md#showing-the-code-in-a-terminal).
 
+## Offer a backup to a connected phone
+
+If [Collie Barkup](https://github.com/0cwa/collie-barkup) runs too, a phone that is already connected can get its backup code without a second scan. It needs a version of Collie that supports this, and Barkup must run with `BARKUP_PHONE_PORT=18083` as in [its README](https://github.com/0cwa/collie-barkup#private-phone-pairing):
+
+```sh
+docker exec barkup /collie-barkup pair create --phone |
+  docker exec -i colliesocket mollysocket -c CONFIG backup offer --account-id ACI --stdin
+```
+
+The phone asks for the `confirmation_code` that the command prints, and connects only when it matches. If this machine is less trusted than the backup server, scan Barkup's QR code instead.
+
+With several phones, add `--receiver-id`; the error lists the choices. The offer is sent once and never stored. `provider_accepted` does not show that the phone received it. If nothing appears, unlock Collie and run the command again. See [the contract](contracts/backup-offer/v1/README.md).
+
 ## Contracts and validation
 
-Versioned interfaces and fixtures cover encrypted push [v1](contracts/encrypted-push/v1/README.md), [v2](contracts/encrypted-push/v2/README.md), [v3](contracts/encrypted-push/v3/README.md) and [v4](contracts/encrypted-push/v4/README.md), [pairing v1](contracts/pairing/v1/README.md), [Molly primary v1](contracts/molly-primary/v1/README.md), and remote lock and erase [v1](contracts/remote-control/v1/README.md) and [v2](contracts/remote-control/v2/README.md). Consumers pin the applicable contract at an exact commit. Database migration does not upgrade an enrollment's negotiated protocol version.
+Versioned interfaces and fixtures cover encrypted push [v1](contracts/encrypted-push/v1/README.md), [v2](contracts/encrypted-push/v2/README.md), [v3](contracts/encrypted-push/v3/README.md) and [v4](contracts/encrypted-push/v4/README.md), [pairing v1](contracts/pairing/v1/README.md), [Molly primary v1](contracts/molly-primary/v1/README.md), remote lock and erase [v1](contracts/remote-control/v1/README.md) and [v2](contracts/remote-control/v2/README.md), and [backup offer v1](contracts/backup-offer/v1/README.md). Consumers pin the applicable contract at an exact commit. Database migration does not upgrade an enrollment's negotiated protocol version.
 
 Encrypted push v1–v4 and Signal-native pairing have implementation and test coverage. CI checks locked Rust builds, synthetic Signal delivery and local image builds with isolated packaging smoke tests. These checks do not establish live phone delivery or end-to-end acceptance; Molly primary and linked receiver operation also require live acceptance. Provider acceptance does not prove device delivery. Consult each contract for its scope and limitations.
 
