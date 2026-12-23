@@ -1573,6 +1573,9 @@ class Harness:
             closed = f"http://127.0.0.1:{unused.getsockname()[1]}"
             with sqlite3.connect(database) as db:
                 saved = db.execute("SELECT subscription_json FROM push_receivers").fetchone()[0]
+        database.chmod(0o644)
+        refused("state_unavailable")
+        database.chmod(0o600)
                 db.execute("UPDATE push_receivers SET subscription_json=?",
                            (saved.replace(self.provider.origin, closed),))
             refused("provider_unreachable", config=self.make_config(db=str(database), allowed_endpoints=[closed]))
@@ -1620,6 +1623,14 @@ class Harness:
         try:
             phone.receive(plaintext, int(time.time()))
         except contract.Rejected as error:
+        damage = "UPDATE push_receivers SET subscription_json=? WHERE receiver_id=?"
+        saved = self.rows("SELECT subscription_json FROM push_receivers WHERE receiver_id=?",
+                          (second["receiver_id"],), database)[0][0]
+        self.rows(damage, ("{}", second["receiver_id"]), database)
+        refused("state_unavailable", "--receiver-id", second["receiver_id"])
+        send("--receiver-id", primary["receiver_id"])
+        capture(paths[0], self.private, self.auth)
+        self.rows(damage, (saved, second["receiver_id"]), database)
             require(str(error) == "receiver_mismatch", "the other phone refused for the wrong reason")
         else:
             raise CheckFailure("a phone accepted another phone's offer")

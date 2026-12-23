@@ -6248,7 +6248,11 @@ mod tests {
         .unwrap();
         store.enroll_receiver(&value, NOW).unwrap();
         let account = value.account_id.clone();
-        let chosen = store.active_receivers(&account).unwrap().pop().unwrap();
+        let chosen = store
+            .active_receivers(&account, None)
+            .unwrap()
+            .pop()
+            .unwrap();
         assert!(store.is_current(&account, &chosen).unwrap());
         assert!(!store.is_current("another-account", &chosen).unwrap());
 
@@ -6259,8 +6263,27 @@ mod tests {
         store.enroll_receiver(&value, NOW).unwrap();
         assert!(!store.is_current(&account, &chosen).unwrap());
 
-        let replacement = store.active_receivers(&account).unwrap().pop().unwrap();
+        let replacement = store
+            .active_receivers(&account, None)
+            .unwrap()
+            .pop()
+            .unwrap();
         assert!(store.is_current(&account, &replacement).unwrap());
+        for (stop, restore) in [
+            (
+                "UPDATE connections SET forbidden=1",
+                "UPDATE connections SET forbidden=0",
+            ),
+            (
+                "UPDATE push_receivers SET state='stale'",
+                "UPDATE push_receivers SET state='active'",
+            ),
+        ] {
+            store.db.execute_batch(stop).unwrap();
+            assert!(!store.is_current(&account, &replacement).unwrap(), "{stop}");
+            store.db.execute_batch(restore).unwrap();
+            assert!(store.is_current(&account, &replacement).unwrap());
+        }
         store.revoke_receiver(&account, &value.receiver_id).unwrap();
         assert!(!store.is_current(&account, &replacement).unwrap());
     }

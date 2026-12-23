@@ -224,10 +224,13 @@ fn check_offer(line: &str, now: i64) -> Result<(i64, String), &'static str> {
     Ok((expires_at, certificate_code))
 }
 
-fn active_receivers(account: &str) -> Result<Vec<ActiveReceiver>, &'static str> {
+/// Every database problem has the same code, whatever the store calls it.
+fn query<T>(
+    read: impl FnOnce(&PushStore) -> Result<T, crate::push_store::StoreError>,
+) -> Result<T, &'static str> {
     PushStore::open(config::get_db())
-        .and_then(|store| store.active_receivers(account))
-        .map_err(|error| error.code())
+        .and_then(|store| read(&store))
+        .map_err(|_| "state_unavailable")
 }
 
 fn choose(account: &str, wanted: Option<&str>) -> Result<ActiveReceiver, Failure> {
@@ -237,10 +240,7 @@ fn choose(account: &str, wanted: Option<&str>) -> Result<ActiveReceiver, Failure
     if !config::is_uuid_valid(account) {
         return Err("account_not_allowed".into());
     }
-    let mut receivers = active_receivers(account)?;
-    if let Some(wanted) = wanted {
-        receivers.retain(|receiver| receiver.receiver_id == wanted);
-    }
+    let mut receivers = query(|store| store.active_receivers(account, wanted))?;
     if receivers.len() > 1 {
         return Err(Failure::Choose(
             receivers
@@ -252,9 +252,8 @@ fn choose(account: &str, wanted: Option<&str>) -> Result<ActiveReceiver, Failure
     match receivers.pop() {
         Some(receiver) => Ok(receiver),
         None => {
-            let (inactive, account_known) = PushStore::open(config::get_db())
-                .and_then(|store| store.inactive_receiver(account, wanted))
-                .map_err(|error| error.code())?;
+            let (inactive, account_known) =
+                query(|store| store.inactive_receiver(account, wanted))?;
             Err(if inactive {
                 "receiver_inactive"
             } else if account_known && wanted.is_none() {
@@ -320,10 +319,8 @@ pub(crate) async fn send(
     let url =
         url::Url::parse(&receiver.subscription.endpoint).map_err(|_| "destination_not_allowed")?;
     let response =
-        post_allowed::post_encrypted_until(url, body, expires_at - SEND_MARGIN_SECONDS, || {
-            PushStore::open(config::get_db())
-                .and_then(|store| store.is_current(account, &receiver))
-                .map_err(|error| error.code())
+        post_allowed::post_backup_offer(url, body, expires_at - SEND_MARGIN_SECONDS, || {
+            query(|store| store.is_current(account, &receiver))
         })
         .await
         .map_err(|error| transport_failure(&error.to_string()))?

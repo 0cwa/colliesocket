@@ -592,13 +592,19 @@ pub(crate) struct ActiveReceiver {
 }
 
 impl PushStore {
-    pub(crate) fn active_receivers(&self, account: &str) -> Result<Vec<ActiveReceiver>> {
+    /// All of them, or only the named one. A damaged row counts only if it is asked for.
+    pub(crate) fn active_receivers(
+        &self,
+        account: &str,
+        receiver: Option<&str>,
+    ) -> Result<Vec<ActiveReceiver>> {
         let mut statement = self.db.prepare(
             "SELECT r.receiver_id,r.label,r.import_id,r.generation,r.subscription_json
              FROM push_receivers r JOIN connections c ON c.uuid=r.account_id
-             WHERE r.account_id=?1 AND r.state='active' AND c.forbidden=0 ORDER BY r.receiver_id",
+             WHERE r.account_id=?1 AND (?2 IS NULL OR r.receiver_id=?2)
+               AND r.state='active' AND c.forbidden=0 ORDER BY r.receiver_id",
         )?;
-        let mut rows = statement.query([account])?;
+        let mut rows = statement.query(params![account, receiver])?;
         let mut receivers = Vec::new();
         while let Some(row) = rows.next()? {
             let subscription: Subscription = serde_json::from_str(&row.get::<_, String>(4)?)?;
@@ -619,9 +625,13 @@ impl PushStore {
 
     /// The generation changes with every new key, address, epoch or revocation.
     pub(crate) fn is_current(&self, account: &str, receiver: &ActiveReceiver) -> Result<bool> {
-        Ok(self.active_receivers(account)?.iter().any(|current| {
-            current.receiver_id == receiver.receiver_id && current.generation == receiver.generation
-        }))
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM push_receivers r JOIN connections c ON c.uuid=r.account_id
+             WHERE r.account_id=?1 AND r.receiver_id=?2 AND r.generation=?3
+               AND r.state='active' AND c.forbidden=0)",
+            params![account, receiver.receiver_id, receiver.generation],
+            |r| r.get(0),
+        )?)
     }
 
     /// Why no active receiver matched: whether a v4 receiver (the named one, if
