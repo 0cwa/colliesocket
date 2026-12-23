@@ -122,6 +122,7 @@ class Phone:
         self.on_screen = False
         self.pending = None
         self.wrong_entries = 0
+        self.attempts = 0
         self.pairing = None
         self.backup = None
 
@@ -197,7 +198,7 @@ class Phone:
         return {"address": offer["url"], "tunnel": offer.get("tunnel"), "replaces": self.backup}
 
     def confirm(self, offer_id, entry, now):
-        """The owner typed a number. Return the text for the existing pairing code."""
+        """The owner typed a number. Return the attempt and the text for the existing pairing code."""
         message = self.current(offer_id, now)
         if not self.on_screen:
             raise Rejected("nothing_to_confirm")
@@ -209,13 +210,16 @@ class Phone:
                 self.forget()
             raise Rejected("wrong_number")
         self.forget()
-        self.pairing = message["owner"]
-        return message["offer"]
+        self.attempts += 1
+        self.pairing = (self.attempts, message["owner"])
+        return self.attempts, message["offer"]
 
-    def finish(self, connection):
-        """Barkup accepted the token. Only now replace the old connection."""
-        pairing, self.pairing = self.pairing, None
-        if self.locked or pairing is None or pairing != self.owner():
+    def finish(self, attempt, connection):
+        """Barkup accepted this attempt's token. Only now replace the old connection."""
+        if self.pairing is None or self.pairing[0] != attempt:
+            raise Rejected("pairing_cancelled")
+        (_, owner), self.pairing = self.pairing, None
+        if self.locked or owner != self.owner():
             raise Rejected("pairing_cancelled")
         self.backup = connection
 
@@ -282,10 +286,11 @@ def phone_states(base, line, identity, now):
     phone.backup = "old connection"
     assert number not in str(phone.open(first, now)), "the phone must not show the number"
     assert phone.open(first, now)["replaces"] == "old connection"
-    assert phone.confirm(first, number, now + 5) == line
+    attempt, text = phone.confirm(first, number, now + 5)
+    assert text == line
     assert phone.backup == "old connection", "replaced before the new offer was redeemed"
     refuse("busy", "new offer while pairing", phone.receive, message(2)[1], now + 5)
-    phone.finish("new connection")
+    phone.finish(attempt, "new connection")
     assert phone.backup == "new connection"
     refuse("nothing_to_confirm", "second confirmation", phone.confirm, first, number, now + 5)
     refuse("duplicate", "repeated push", phone.receive, message(1)[1], now + 5)
@@ -298,7 +303,7 @@ def phone_states(base, line, identity, now):
     for _ in range(MAX_WRONG_ENTRIES - 1):
         refuse("wrong_number", "wrong number", phone.confirm, first, wrong, now + 1)
         phone.open(first, now + 1)
-    assert phone.confirm(first, number, now + 1) == line, "a third entry must still work"
+    assert phone.confirm(first, number, now + 1)[1] == line, "a third entry must still work"
     phone, first = showing()
     for _ in range(MAX_WRONG_ENTRIES):
         refuse("wrong_number", "wrong number", phone.confirm, first, wrong, now + 1)
@@ -325,15 +330,21 @@ def phone_states(base, line, identity, now):
         refuse("receiver_mismatch", "owner changed before confirmation", phone.confirm, first, number, now)
         phone, first = showing()
         phone.backup = "old connection"
-        phone.confirm(first, number, now)
+        attempt, _ = phone.confirm(first, number, now)
         change_owner(phone)
-        refuse("pairing_cancelled", "owner changed while pairing", phone.finish, "new connection")
+        refuse("pairing_cancelled", "owner changed while pairing", phone.finish, attempt, "new connection")
         assert phone.backup == "old connection"
     phone, first = showing()
-    phone.confirm(first, number, now)
+    cancelled, _ = phone.confirm(first, number, now)
     phone.lock()
     phone.locked = False
-    refuse("pairing_cancelled", "locked while pairing", phone.finish, "new connection")
+    refuse("pairing_cancelled", "locked while pairing", phone.finish, cancelled, "first server")
+    second = phone.receive(message(2)[1], now)
+    phone.open(second, now)
+    attempt, _ = phone.confirm(second, number, now)
+    refuse("pairing_cancelled", "late answer to a cancelled attempt", phone.finish, cancelled, "first server")
+    phone.finish(attempt, "second server")
+    assert phone.backup == "second server", "a late answer must not end the newer attempt"
 
     phone = Phone(*identity)
     for index in range(MAX_RETAINED):

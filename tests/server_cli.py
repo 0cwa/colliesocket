@@ -1536,9 +1536,9 @@ class Harness:
         require(offer_id == result["offer_id"]
                 and phone.pending["expires_at"] == result["expires_at"], "output and message differ")
         require(shown["address"] == printed["url"], "the phone shows a different backup server")
-        require(phone.confirm(offer_id, result["confirmation_code"], now).encode() + b"\n" == offer,
-                "Barkup's line changed on the way")
-        phone.finish("synthetic connection")
+        attempt, received = phone.confirm(offer_id, result["confirmation_code"], now)
+        require(received.encode() + b"\n" == offer, "Barkup's line changed on the way")
+        phone.finish(attempt, "synthetic connection")
         try:
             phone.receive(plaintext, now)
         except contract.Rejected as error:
@@ -1557,7 +1557,7 @@ class Harness:
         result, now = send(data=with_tunnel), int(time.time())
         offer_id = phone.receive(capture(paths[0], self.private, self.auth)[1], now)
         phone.open(offer_id, now)
-        require(phone.confirm(offer_id, result["confirmation_code"], now).encode() == with_tunnel.rstrip(),
+        require(phone.confirm(offer_id, result["confirmation_code"], now)[1].encode() == with_tunnel.rstrip(),
                 "tunnel offer changed")
         self.mark("provider lifetime follows the offer;an offer with a tunnel passes unchanged")
 
@@ -1596,10 +1596,12 @@ class Harness:
             self.provider.take()
         require(self.snapshot(database) == before, "a refused offer changed the database")
         text, account = line().decode().strip(), ("--account-id", ACCOUNT)
+        escaped = text.replace("collie_barkup_pairing", "collie\\u005fbarkup_pairing")
+        require(escaped != text and json.loads(escaped) == json.loads(text), "the escaped offer is not the same offer")
         for arguments in (("backup", "offer", *account), ("backup", "offer", *account, "--stdin", text),
                           ("backup", "offer", *account, f"--stdin={text}"), ("backup", "offer", *account, "--offer", text),
                           ("backup", text), ("ba", "off", text), ("backup", "offer", printed["token"]), (text,),
-                          ("backups", text), ("push", "drain", text)):
+                          ("backups", text), ("push", "drain", text), (escaped,), ("push", f"--offer={escaped}")):
             result = subprocess.run([str(self.binary), "--config", str(config), *arguments],
                                     input=b"", capture_output=True, env=self.env, timeout=15, check=False)
             require(result.returncode == 2 and not result.stdout, "an offer was accepted outside standard input")

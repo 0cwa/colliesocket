@@ -232,10 +232,15 @@ confirmation counts only for the exact `offer` on screen, identified by its
 4. Pass `offer` once to the existing Barkup pairing code that can be cancelled,
    with all of its own checks. Repeat the checks of step 2 right before it uses the
    network. Locking the app, or a change of account or receiver, cancels it.
+   Each confirmation starts a new **attempt** with its own handle, kept until the
+   new connection is stored. Cancelling an attempt ends its handle under the lock.
 5. Keep the existing backup connection until Barkup has accepted the new token.
-   Then replace it only if the app is unlocked and the account and receiver are
-   still the same. Otherwise discard the new connection. Barkup then still lists
-   a device, which the owner can remove with `devices revoke`.
+   Then replace it only if this attempt's handle is still the current one, the app
+   is unlocked and the account and receiver are still the same. Otherwise discard
+   the new connection. A late answer to a cancelled attempt MUST NOT store
+   anything, and MUST NOT end or change a newer attempt, even one for the same
+   account and receiver. Barkup then still lists a device, which the owner can
+   remove with `devices revoke`.
 
 ## Security
 
@@ -264,7 +269,8 @@ Known weak points:
   cannot predict it, because the real offer contains Barkup's random token. The
   owner types the number of the real offer, so a forged request fails unless its
   number happens to be the same: one chance in a million for each forged request
-  that the owner answers.
+  that the owner answers with that number. Each other number the owner tries is
+  one more chance, up to three for each request.
 - **What the number does not stop.** A CollieSocket that is taken over while
   running sees the real offer. It can search for a forged one with the same
   number, which takes about a million tries, or use the token first. Someone with

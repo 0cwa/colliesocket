@@ -197,8 +197,7 @@ fn application_log_builder(
 fn backup_argument(argument: &std::ffi::OsStr) -> bool {
     let argument = argument.to_string_lossy();
     // clap also accepts the start of a command name.
-    (!argument.is_empty() && "backup".starts_with(&*argument))
-        || argument.contains("collie_barkup_pairing")
+    (!argument.is_empty() && "backup".starts_with(&*argument)) || argument.contains('{')
 }
 
 pub async fn cli() {

@@ -201,7 +201,7 @@ fn barkup_certificate(encoded: &str) -> bool {
 }
 
 /// The number that the owner types on the phone. The phone computes it from the
-/// line it received, so it differs for any other offer.
+/// line it received, so a forged offer matches only by chance.
 fn confirmation_code(line: &str) -> String {
     let digest = openssl::sha::sha256(&[CONFIRMATION_DOMAIN, line.as_bytes()].concat());
     let mut number = [0; 8];
