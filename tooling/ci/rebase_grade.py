@@ -24,7 +24,7 @@ SHALLOW = ("Shallow history; fetch the full history first: "
            "`git fetch --unshallow --filter=blob:none origin`")
 # CollieSocket is a Rust server with no Android/locale string XML resources.
 LOCALIZATION_PATH = None
-TEST_PATH_RE = re.compile(r"^tests/")
+TEST_PATH_RE = re.compile(r"(?:^|/)tests/")
 NON_RUNTIME_PREFIXES = (
     "tooling/",
     "docs/",

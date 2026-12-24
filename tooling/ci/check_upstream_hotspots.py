@@ -25,6 +25,8 @@ from typing import NamedTuple
 UPSTREAM_REPOSITORY = "mollyim/mollysocket"
 UPSTREAM_TRAILER_RE = re.compile(rf"^Upstream: {re.escape(UPSTREAM_REPOSITORY)} ", re.M)
 MOLLYSOCKET_TRAILER_RE = re.compile(rf"^Upstream: {re.escape(UPSTREAM_REPOSITORY)} (.+)$", re.M)
+FORK_BASE_COMMIT = "f1e10c97d4644df4d326b9d7dedb160b297d41ca"
+FORK_BASE_LABEL = "fork-base"
 SOURCE_SUFFIXES = (".rs",)
 REVIEW_INSTRUCTION = (
     "Implement the best overall option. Compare correctness, user experience, maintainability and upstream "
@@ -80,6 +82,18 @@ def latest_upstream_release(ref):
             section = message.partition("Conflicts at merge time:")[2].strip().split("\n\n", 1)[0]
             conflicts = set(re.findall(r"^[-*] (.+) \([^)]+\)$", section, re.M))
             return parent_list[1], match.group(1).strip(), conflicts
+    if FORK_BASE_COMMIT:
+        exists = subprocess.run(
+            ["git", "cat-file", "-e", "--end-of-options", f"{FORK_BASE_COMMIT}^{{commit}}"],
+            cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if exists.returncode == 0:
+            ancestor = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", "--end-of-options", FORK_BASE_COMMIT, ref],
+                cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if ancestor.returncode == 0:
+                return FORK_BASE_COMMIT, FORK_BASE_LABEL, set()
     return None, None, set()
 
 

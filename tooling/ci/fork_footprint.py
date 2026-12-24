@@ -499,11 +499,16 @@ def dossiers(head_ref, out, since_ref=None, max_kb=150):
         else:
             body.append("No runtime diff parts for this domain.")
         entry["md_parts"] = write_text_parts(out, key.lower(), "\n".join(body) + "\n", max_bytes)
+        if len(entry["md_parts"]) > 1:
+            overview = [f"# {key}: {entry['title']}", "", f"Runtime files: {len(entry['files'])} (list: `{files_pointer}`).", "",
+                        "Parts:"] + [f"- [{name}]({name})" for name in entry["md_parts"]]
+            (out / f"{key.lower()}.md").write_text("\n".join(overview) + "\n")
         entry["file_count"] = len(entry["files"])
         entry["files_pointer"] = files_pointer
         entry["files_parts"] = files_parts
         entry["diff_part_count"] = len(entry["diff_parts"])
         entry.pop("files", None)
+        entry.pop("diff_parts", None)
     (out / "manifest-and-build-delta.md").write_text(manifest_delta(head, merges))
     leads = security_leads(head, merges)
     security_pointer, security_parts = write_json_parts(out, "security-leads", leads, max_bytes)

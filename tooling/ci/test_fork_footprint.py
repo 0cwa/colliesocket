@@ -399,8 +399,13 @@ class ForkFootprintTests(unittest.TestCase):
                 with patch.object(fp, "UPSTREAM_FORK_BASE", base), \
                         patch.object(baselines, "PINS", {"mollysocket": (("fork-base", base),)}), \
                         patch.object(fp, "target_policy_matches", return_value=True):
-                    md_match = fp.pr_markdown(report)
-                self.assertIn("Upstream review skipped — no MollySocket release found", md_match)
+                    with patch.object(hot, "FORK_BASE_COMMIT", "0" * 40):
+                        md_skip = fp.pr_markdown(report)
+                    with patch.object(hot, "FORK_BASE_COMMIT", base):
+                        md_fallback = fp.pr_markdown(report)
+                self.assertIn("Upstream review skipped — no MollySocket release found", md_skip)
+                self.assertIn("## Within upstream edit limits", md_fallback)
+                self.assertIn("`fork-base`", md_fallback)
 
 
 if __name__ == "__main__":

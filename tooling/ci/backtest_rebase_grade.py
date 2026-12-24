@@ -268,7 +268,8 @@ def summarize(results):
     for result in results:
         if "error" in result:
             continue
-        row = grades.setdefault(result["lineage_grade"] if result["grade"] != "?" else "?",
+        ungraded = result["grade"] == "?" or result.get("evidence_status") != "full"
+        row = grades.setdefault("?" if ungraded else result["lineage_grade"],
                                 Counter(pairs=0, added_conflicts=0, changed_regions=0, unknown_regions=0))
         row["pairs"] += 1
         row["added_conflicts"] += bool(result["added"])
@@ -303,7 +304,7 @@ def outcome_table(results, history):
         if pair in pairs or "error" in result or "magnitude" not in result:
             raise ValueError(f"PR #{pair[0]} ({pair[1]}) is duplicated, failed or has no magnitude")
         pairs.add(pair)
-        if result["grade"] == "?":
+        if result["grade"] == "?" or result.get("evidence_status") != "full":
             continue
         lineage = lineages.setdefault(result["lineage"], {"upgrades": set(), "grades": {}})
         lineage["upgrades"].add(result["upgrade"])
@@ -380,6 +381,7 @@ def main(argv=None):
             if args.magnitude or args.magnitude_only:
                 outcome["magnitude"] = conflict_magnitude(before_tree, after_tree, before, after)
             results.append({**sample, "grade": report.get("grade", "?"),
+                            "evidence_status": report.get("evidence_status"),
                             "lineage_grade": report.get("lineages", {}).get(sample["lineage"], {}).get("grade", "?"),
                             **outcome})
         except (OSError, ValueError, subprocess.CalledProcessError) as error:

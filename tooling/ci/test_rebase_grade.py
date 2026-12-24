@@ -90,6 +90,7 @@ class GitFixture(unittest.TestCase):
         self.fork_base = self.commit("upstream base")
         patch.object(baselines, "PINS", {"mollysocket": (("fork-base", self.fork_base),)}).start()
         patch.object(fp, "UPSTREAM_FORK_BASE", self.fork_base).start()
+        patch.object(hot, "FORK_BASE_COMMIT", self.fork_base).start()
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
@@ -139,6 +140,7 @@ class GitFixture(unittest.TestCase):
         self.branch("owned-pr", self.fork_base)
         self.write("src/backup_offer.rs", "pub fn offer() {}\n")
         self.write("crates/colliesocket-extra/src/lib.rs", "pub fn extra() {}\n")
+        self.write("crates/colliesocket-extra/tests/integration.rs", "fn test_extra() {}\n")
         self.write("tests/server_cli.py", "# test\n")
         owned_head = self.commit("add owned runtime")
         r_owned = grade.analyze(fp, self.fork_base, owned_head)
@@ -297,9 +299,27 @@ class GitFixture(unittest.TestCase):
         self.write("src/server.rs", "\n".join(f"fn f{i}() {{ if true {{}} }}" for i in range(12)) + "\n")
         pr_head = self.commit("big edit")
 
+        # No recorded merge and unreachable fork base -> skip cleanly
+        buf_skip = io.StringIO()
+        with patch.object(hot, "FORK_BASE_COMMIT", "0" * 40):
+            self.assertTrue(hot.check(self.fork_base, pr_head, "", 180, 6, 3, out=buf_skip))
+        self.assertIn("SKIP: no merged MollySocket release found", buf_skip.getvalue())
+
+        # No recorded merge with reachable fork base -> evaluate against fork-base
         buf = io.StringIO()
         self.assertTrue(hot.check(self.fork_base, pr_head, "", 180, 6, 3, out=buf))
-        self.assertIn("SKIP: no merged MollySocket release found", buf.getvalue())
+        self.assertIn("before fork-base", buf.getvalue())
+        self.assertIn("src/server.rs:", buf.getvalue())
+
+        # Over-budget edit against fork-base (12 replaced > 9) fails even without recorded merges
+        self.branch("pr-u0", u0)
+        self.write("src/server.rs", "\n".join(f"fn h{i}() {{ if true {{}} }}" for i in range(12)) + "\n")
+        pr_u0 = self.commit("big edit on u0")
+        buf_u0 = io.StringIO()
+        with patch.object(hot, "FORK_BASE_COMMIT", u0):
+            self.assertFalse(hot.check(u0, pr_u0, "", 180, 6, 3, out=buf_u0))
+        self.assertIn("before fork-base", buf_u0.getvalue())
+        self.assertIn("FAIL: Busy upstream files", buf_u0.getvalue())
 
         self.branch("upstream", u0)
         self.write("src/config.rs", "pub const X: usize = 9;\n")
@@ -342,11 +362,23 @@ class GitFixture(unittest.TestCase):
         self.assertEqual(after, {"src/server.rs"})
         mag = backtest.conflict_magnitude(before_tree, after_tree, before, after)
         self.assertEqual(mag["totals"]["new_paths"], 1)
-        table = backtest.outcome_table(
-            [{"pr": 1, "lineage": "mollysocket", "upgrade": u1, "grade": "A", "lineage_grade": "A", "magnitude": mag}],
-            self.fork_base,
-        )
+        recovered_row = {
+            "pr": 1, "lineage": "mollysocket", "upgrade": u1, "grade": "A",
+            "evidence_status": "recovered", "lineage_grade": "A", "magnitude": mag,
+            "added": ["src/server.rs"], "shared_regions_changed": [], "shared_regions_unknown": [],
+        }
+        full_row = {
+            "pr": 2, "lineage": "mollysocket", "upgrade": u1, "grade": "A",
+            "evidence_status": "full", "lineage_grade": "A", "magnitude": mag,
+            "added": ["src/server.rs"], "shared_regions_changed": [], "shared_regions_unknown": [],
+        }
+        table = backtest.outcome_table([recovered_row, full_row], self.fork_base)
+        self.assertEqual(table["lineages"]["mollysocket"]["grades"]["A"]["measured"], 1)
         self.assertEqual(table["lineages"]["mollysocket"]["grades"]["A"]["more_work"], 1)
+        summary = backtest.summarize([recovered_row, full_row])
+        self.assertEqual(summary["ungraded"], 1)
+        self.assertEqual(summary["by_lineage_grade"]["?"]["pairs"], 1)
+        self.assertEqual(summary["by_lineage_grade"]["A"]["pairs"], 1)
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ python3 tooling/ci/fork_footprint.py pr-report --base origin/main --head HEAD
 | Files that conflicted in the latest recorded MollySocket merge or changed in 6+ MollySocket commits in the preceding 180 days | 3 | 9 |
 | Other upstream `.rs` files | 6 | 9 |
 
-Until the first recorded `Upstream: mollyim/mollysocket <ref>` merge commit lands on `main`, there is no upstream churn window to anchor against, so the hotspot budget check skips cleanly while the `shadow-v1` grade continues measuring edits against the pinned fork base.
+Until the first recorded `Upstream: mollyim/mollysocket <ref>` merge commit lands on `main`, the hotspot budget check falls back to the pinned fork base (`f1e10c97d4644df4d326b9d7dedb160b297d41ca`, labeled `fork-base`) once verified reachable; repositories with neither a recorded merge nor a reachable fork base skip cleanly.
 
 When a file exceeds budget, compare alternatives in the PR description using distinct fields of at least 20 characters each:
 
