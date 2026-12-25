@@ -27,7 +27,7 @@ def check_binary(binary):
     checks = ["test URL, CA and validation markers absent from executable"]
     environment = {
         key: value for key, value in os.environ.items()
-        if not key.startswith(("MOLLY_", "ROCKET_")) and key != "RUST_LOG"
+        if not key.startswith(("COLLIESOCKET_", "MOLLY_", "ROCKET_")) and key != "RUST_LOG"
     }
     with tempfile.TemporaryDirectory(prefix="colliesocket-signal-absent-") as temporary:
         directory = Path(temporary)
@@ -43,6 +43,8 @@ def check_binary(binary):
                 env.update(
                     MOLLY_TEST_SIGNAL_URL="SYNTHETIC-INVALID-SIGNAL-URL",
                     MOLLY_TEST_SIGNAL_CA=str(directory / "SYNTHETIC-MISSING-CA.pem"),
+                    COLLIESOCKET_TEST_SIGNAL_URL="SYNTHETIC-INVALID-SIGNAL-URL",
+                    COLLIESOCKET_TEST_SIGNAL_CA=str(directory / "SYNTHETIC-MISSING-CA.pem"),
                 )
             config.write_text(contents)
             config.chmod(0o600)

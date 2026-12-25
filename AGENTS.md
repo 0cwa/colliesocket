@@ -1,6 +1,6 @@
 # CollieSocket agent notes
 
-- Downstream of MollySocket. Keep the `mollysocket` executable name, `MOLLY_` configuration and upstream attribution.
+- Downstream of MollySocket. Prefer `colliesocket` and `COLLIESOCKET_` in user-facing setup and docs while keeping `mollysocket`, `ms`, `MOLLY_` configuration, and upstream attribution working as compatibility aliases.
 - `contracts/encrypted-push/v1` is frozen, and other repos pin it by commit. A behaviour change goes in a new contract version with a migration note.
 - Keep these protections when changing send or enrollment code: address and redirect checks in `src/utils/post_allowed.rs`, no plaintext fallback for encrypted enrollments, no secrets in logs.
 - A provider 2xx means the provider accepted the message, not that a device received it.

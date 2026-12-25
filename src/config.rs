@@ -210,6 +210,7 @@ pub fn load_config(cli_config_path: Option<PathBuf>) {
         }
 
         figment = figment.merge(Env::prefixed("MOLLY_").ignore(&["conf"]));
+        figment = crate::colliesocket_config::merge_env(figment);
 
         let mut config: Config = match figment.extract() {
             Ok(config) => config,
@@ -280,6 +281,14 @@ fn get_config_path(cli_config_path: Option<PathBuf>) -> Option<PathBuf> {
     }
 
     // from environment variable
+    if let Some(path) = crate::colliesocket_config::env_config_path() {
+        if path.exists() {
+            return Some(path);
+        } else {
+            eprintln!("invalid_configuration");
+            process::exit(1);
+        }
+    }
     if let Some(env_path) = env::var_os("MOLLY_CONF") {
         let path = Into::<PathBuf>::into(env_path);
         if path.exists() {
@@ -291,6 +300,7 @@ fn get_config_path(cli_config_path: Option<PathBuf>) -> Option<PathBuf> {
     }
 
     // from xdg_config_home
+    paths.extend(crate::colliesocket_config::default_config_candidates());
     if let Some(proj_dirs) = ProjectDirs::from("org", "mollyim", "mollysocket") {
         paths.push(proj_dirs.config_dir().join("config.toml"));
     }

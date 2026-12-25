@@ -78,11 +78,11 @@ impl StoreError {
     pub(crate) fn state_path_hint(self) -> Option<&'static str> {
         use StatePathProblem::*;
         match self {
-            Self::UnsafeStatePath(InvalidPath) => {
-                Some("SQLite state requires a filesystem database path; check db or MOLLY_DB.")
-            }
+            Self::UnsafeStatePath(InvalidPath) => Some(
+                "SQLite state requires a filesystem database path; check db, COLLIESOCKET_DB or MOLLY_DB.",
+            ),
             Self::UnsafeStatePath(Directory) => Some(
-                "SQLite state directory rejected; check db or MOLLY_DB. The database parent must be an accessible, service-owned directory with mode 0700, not a symlink. A relative path, including the ./mollysocket.db used when db, MOLLY_DB and STATE_DIRECTORY are all unset, starts at the working directory, not at the config file's directory.",
+                "SQLite state directory rejected; check db, COLLIESOCKET_DB or MOLLY_DB. The database parent must be an accessible, service-owned directory with mode 0700, not a symlink. A relative path, including the ./mollysocket.db used when db, COLLIESOCKET_DB, MOLLY_DB and STATE_DIRECTORY are all unset, starts at the working directory, not at the config file's directory.",
             ),
             Self::UnsafeStatePath(Database) => Some(
                 "SQLite database file rejected; it must be accessible and be a regular, service-owned file with mode 0600 and one hard link.",

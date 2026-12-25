@@ -7,6 +7,7 @@
 
 mod backup_offer;
 mod cli;
+mod colliesocket_config;
 mod compact_offer;
 mod config;
 mod control;

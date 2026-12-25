@@ -14,7 +14,7 @@ The grader scripts in `tooling/ci/` (`fork_grader_config.py`, `check_upstream_ho
 | Upstream-owned | Files present in the active MollySocket baseline tree (for example `src/main.rs`, `src/config.rs`, `src/db.rs`, `src/server.rs`, `src/server/*`, `src/cli.rs`, `src/cli/*`, `src/ws.rs`, `src/ws/*`, `src/utils/*`, `Cargo.toml`) |
 | Generated (excluded from handwritten edit budgets) | `Cargo.lock`, `crates/*/Cargo.lock`, `fuzz/Cargo.lock`, `src/ws/proto_*.rs` |
 
-Keep `mollysocket` binary naming, `MOLLY_` environment configuration, and upstream attribution intact. Put new CollieSocket modules in new files under `crates/` or `src/` and call them through narrow hooks in existing upstream files.
+Prefer `colliesocket` and `COLLIESOCKET_` in user-facing setup while keeping `mollysocket` binary naming, `MOLLY_` environment configuration, and upstream attribution intact as compatibility aliases. Put new CollieSocket modules in new files under `crates/` or `src/` and call them through narrow hooks in existing upstream files.
 
 ## Advisory rebase burden grade (`shadow-v1`)
 

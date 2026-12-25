@@ -4,14 +4,14 @@ Use this guide to install CollieSocket as a systemd service. For a container bui
 
 ## Install the binary with a dedicated user
 
-CollieSocket is downstream of [MollySocket](https://github.com/mollyim/mollysocket). It keeps the `mollysocket` executable and `MOLLY_` configuration interface.
+CollieSocket is downstream of [MollySocket](https://github.com/mollyim/mollysocket). Install and run it as `colliesocket` using `COLLIESOCKET_*` environment variables and `/etc/colliesocket` / `/var/lib/colliesocket`. The upstream `mollysocket` / `ms` names and `MOLLY_*` configuration variables remain supported as backwards-compatible aliases.
 
 #### Create a dedicated account
 
 The service will run with a dedicated account, so create it:
 
 ```console
-# useradd mollysocket -M
+# useradd colliesocket -M
 ```
 
 #### Install the binary
@@ -24,62 +24,62 @@ Install [Rust and Cargo](https://www.rust-lang.org/tools/install) and the system
 $ git clone https://github.com/0cwa/colliesocket.git
 $ cd colliesocket
 $ cargo build --release --locked
-# install -m 0755 target/release/mollysocket /usr/local/bin/mollysocket
-# ln -s /usr/local/bin/mollysocket /usr/local/bin/ms
+# install -m 0755 target/release/mollysocket /usr/local/bin/colliesocket
 ```
 
-The `ms` alias is required by the service units below. Run the commands marked `#` as root. The systemd units, service account, configuration paths and `MOLLY_` settings keep their existing `mollysocket` names.
-
-For an optional `colliesocket` command on a system where that name is unused, add a second alias. The existing commands and services continue to work:
+Run the commands marked `#` as root. If you have existing scripts or units that invoke `mollysocket` or `ms`, add optional compatibility symlinks:
 
 ```console
-# ln -s /usr/local/bin/mollysocket /usr/local/bin/colliesocket
+# ln -s /usr/local/bin/colliesocket /usr/local/bin/mollysocket
+# ln -s /usr/local/bin/colliesocket /usr/local/bin/ms
 ```
 
 ## Install systemd services
 
-From the same checkout, install the two service units and reload systemd:
+From the same checkout, install the two CollieSocket service units and reload systemd:
 
 ```console
-# install -m 0644 mollysocket.service mollysocket-vapid.service /etc/systemd/system/
+# install -m 0644 colliesocket.service colliesocket-vapid.service /etc/systemd/system/
 # systemctl daemon-reload
 ```
 
+(The legacy `mollysocket.service` and `mollysocket-vapid.service` units remain in the repository for existing MollySocket migrations.)
+
 ### Configure the database path
 
-For a fresh systemd install, the bundled units use `/var/lib/mollysocket/ms.db`. The main service creates the state directory owned by `mollysocket` with mode `0700`. The setup unit writes the absolute database path only when there is no existing `conf.toml`.
+For a fresh systemd install, the bundled CollieSocket units use `/var/lib/colliesocket/colliesocket.db`. The main service creates the state directory owned by `colliesocket` with mode `0700`. The setup unit writes the absolute database path only when there is no existing `conf.toml`.
 
-If reusing a config or starting the binary manually, check the effective database path before starting. Set an absolute `db` path at the top level of `conf.toml`; a `MOLLY_DB` environment setting takes precedence.
+If reusing a config or starting the binary manually, check the effective database path before starting. Set an absolute `db` path at the top level of `conf.toml`; a `COLLIESOCKET_DB` (or legacy `MOLLY_DB`) environment setting takes precedence.
 
-Without either setting, the database is `mollysocket.db` in the directory named by `STATE_DIRECTORY`. systemd sets that variable for the bundled server unit, so the service uses `/var/lib/mollysocket/mollysocket.db`. Where the variable is unset, as in a normal shell, the path is `./mollysocket.db`. Set an absolute `db` path so that commands you run yourself open the same database as the service.
+Without either setting, the database is `mollysocket.db` in the directory named by `STATE_DIRECTORY`. systemd sets that variable for the bundled server unit, so the service uses `/var/lib/colliesocket/mollysocket.db` if `db` is omitted. Where the variable is unset, as in a normal shell, the path is `./mollysocket.db`. Set an absolute `db` path so that commands you run yourself open the same database as the service.
 
-A `db` or `MOLLY_DB` value is used as written. A relative one starts at the process's working directory, which is `/` for the bundled server unit, not at the directory holding `conf.toml`. Starting the binary yourself from `/etc/mollysocket` with a relative path fails with `unsafe_file`.
+A `db`, `COLLIESOCKET_DB`, or `MOLLY_DB` value is used as written. A relative one starts at the process's working directory, which is `/` for the bundled server unit, not at the directory holding `conf.toml`. Starting the binary yourself from `/etc/colliesocket` with a relative path fails with `unsafe_file`.
 
-If a unit override sets `WorkingDirectory=` and neither `db` nor `MOLLY_DB` is set, the service has been using `mollysocket.db` in that directory. Before upgrading, set `db` to that file's absolute path, or the service starts with a new, empty database.
+If a unit override sets `WorkingDirectory=` and neither `db`, `COLLIESOCKET_DB`, nor `MOLLY_DB` is set, the service has been using `mollysocket.db` in that directory. Before upgrading, set `db` to that file's absolute path, or the service starts with a new, empty database.
 
-CollieSocket requires the database's immediate parent to be owned by the account running the server and have mode `0700`. An existing database and any `-wal`, `-shm` or `-journal` sidecars must be regular files with one hard link, the same owner, and mode `0600`. Keep `/etc/mollysocket` for configuration; do not make it the database directory. To clear `unsafe_file`, fix the database path rather than the mode of `/etc/mollysocket`; systemd logs a warning if that mode is not `0755`.
+CollieSocket requires the database's immediate parent to be owned by the account running the server and have mode `0700`. An existing database and any `-wal`, `-shm` or `-journal` sidecars must be regular files with one hard link, the same owner, and mode `0600`. Keep `/etc/colliesocket` for configuration; do not make it the database directory. To clear `unsafe_file`, fix the database path rather than the mode of `/etc/colliesocket`; systemd logs a warning if that mode is not `0755`.
 
 For a **fresh manual install only**, create the dedicated state directory before starting the binary:
 
 ```console
-# install -d -o mollysocket -g mollysocket -m 0700 /var/lib/mollysocket
+# install -d -o colliesocket -g colliesocket -m 0700 /var/lib/colliesocket
 ```
 
 ```toml
-db = "/var/lib/mollysocket/ms.db"
+db = "/var/lib/colliesocket/colliesocket.db"
 ```
 
 For an existing deployment, locate the current database before changing the path. Stop the server before moving its state, back up the database including any SQLite sidecars and preserve the existing VAPID identity. Do not point the service at a new empty database to clear the error.
 
 ### Start the service
 
-You should be able to see that service now `systemctl status mollysocket`.
+You should be able to see that service now `systemctl status colliesocket`.
 
-You can enable it `systemctl enable --now mollysocket`, the service is now active (`systemctl status mollysocket`), and will be started on system boot.
+You can enable it `systemctl enable --now colliesocket`, the service is now active (`systemctl status colliesocket`), and will be started on system boot.
 
 ## App configuration
 
-*If you host your own Push server*, then explicitly add it to the allowed endpoints. In `/etc/mollysocket/conf.toml`, edit `allowed_endpoints = ['*', 'https://push.mydomain.tld']` (remove `'*'` if you will use your push server only). Then restart the service `systemctl restart mollysocket`.
+*If you host your own Push server*, then explicitly add it to the allowed endpoints. In `/etc/colliesocket/conf.toml`, edit `allowed_endpoints = ['*', 'https://push.mydomain.tld']` (remove `'*'` if you will use your push server only). Then restart the service `systemctl restart colliesocket`.
 
 
 ## (Option A) Proxy server
@@ -105,7 +105,7 @@ Encrypted receiver enrollment uses a [protected private import](docs/encrypted-p
 
 ## (Optional) Legacy Air Gapped compatibility
 
-Legacy Air Gapped mode is compatibility behavior, not encrypted enrollment. If an older client requires it, generate its QR locally with `mollysocket qr-code airgapped`. The command runs under the configured service environment and prints the QR in its terminal; it is not available from the browser homepage or systemd journal. Configure a valid VAPID key and an explicitly configured, unexpired `legacy_wake_until` deadline (no more than 24 hours ahead) first. The `qr-code url` command and HTTP registration route are disabled.
+Legacy Air Gapped mode is compatibility behavior, not encrypted enrollment. If an older client requires it, generate its QR locally with `colliesocket qr-code airgapped`. The command runs under the configured service environment and prints the QR in its terminal; it is not available from the browser homepage or systemd journal. Configure a valid VAPID key and an explicitly configured, unexpired `legacy_wake_until` deadline (no more than 24 hours ahead) first. The `qr-code url` command and HTTP registration route are disabled.
 
 Do not use legacy `connection add` for encrypted enrollment. Use [protected private import](docs/encrypted-push-server-v1.md) or [local pairing](contracts/pairing/v1/README.md). A successful provider response means the provider accepted the message, not that a device received it.
 
@@ -118,5 +118,5 @@ Once you have registered a receiver, restrict `allowed_uuids` to its account and
 If you wish to backup your VAPID privkey, you can run the following:
 
 ```console
-# systemd-creds decrypt /etc/mollysocket/vapid.key
+# systemd-creds decrypt /etc/colliesocket/vapid.key
 ```
