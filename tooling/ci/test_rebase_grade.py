@@ -166,7 +166,7 @@ class GitFixture(unittest.TestCase):
         self.assertIn("## Rebase burden: S (advisory)", rendered)
         self.assertNotIn("~A or worse", rendered)
 
-        # New CollieSocket-owned module under src/ -> A+ (owned_runtime=1)
+        # New CollieSocket-owned modules under src/ and crates/ -> A+ (owned_runtime=2)
         self.branch("owned-pr", self.fork_base)
         self.write("src/backup_offer.rs", "pub fn offer() {}\n")
         self.write("crates/colliesocket-extra/src/lib.rs", "pub fn extra() {}\n")
@@ -175,8 +175,8 @@ class GitFixture(unittest.TestCase):
         owned_head = self.commit("add owned runtime")
         r_owned = grade.analyze(fp, self.fork_base, owned_head)
         self.assertEqual(r_owned["grade"], "A+")
-        # crates/ is in fork_owned_prefixes; canonical engine counts non-fork-owned new runtime files (src/backup_offer.rs)
-        self.assertEqual(r_owned["owned_runtime"], 1)
+        # Both src/backup_offer.rs and crates/colliesocket-extra/src/lib.rs are non-test, non-excluded runtime files
+        self.assertEqual(r_owned["owned_runtime"], 2)
         self.assertEqual(r_owned["paths"], 0)
 
         # Generated lockfile/proto edit -> A+ (generated=2, owned_runtime=0, paths=0)
