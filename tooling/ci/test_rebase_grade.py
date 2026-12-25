@@ -1,5 +1,6 @@
 """Unit tests for CollieSocket's shadow-v1 rebase burden grader and backtest."""
 
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
@@ -12,8 +13,29 @@ from unittest.mock import patch
 import backtest_rebase_grade as backtest
 import check_upstream_hotspots as hot
 import fork_footprint as fp
+import fork_grader_config as fg_config
 import rebase_baselines as baselines
 import rebase_grade as grade
+import verify_vendored
+
+
+CFG = fg_config.load_config()
+
+
+def config_with(
+    *,
+    pins=None,
+    fork_bases=None,
+):
+    upstream = CFG.upstreams["mollysocket"]
+    if pins is not None:
+        upstream = replace(
+            upstream,
+            pins=tuple(fg_config.UpstreamPin(ref=ref, commit=commit) for ref, commit in pins),
+        )
+    if fork_bases is not None:
+        upstream = replace(upstream, fork_bases=frozenset(fork_bases))
+    return replace(CFG, upstreams={**CFG.upstreams, "mollysocket": upstream})
 
 
 def row(**changes):
@@ -56,8 +78,13 @@ class GradeCeilings(unittest.TestCase):
         self.assertEqual(grade.grade_rows([], owned_runtime=1)["grade"], "A+")
         self.assertEqual(grade.grade_rows([row(copied=True)])["grade"], "C")
         self.assertEqual(grade.grade_rows([row(deleted_file=True)])["grade"], "D")
-        self.assertIsNone(grade.LOCALIZATION_PATH)
-        self.assertFalse(grade.is_localization("app/src/main/res/values-sv/strings.xml"))
+        self.assertIsNone(CFG.paths.localization_re)
+        self.assertFalse(CFG.is_localization("app/src/main/res/values-sv/strings.xml"))
+
+    def test_vendored_hashes(self):
+        config_path = Path(__file__).with_name("fork_grader.toml")
+        self.assertEqual(verify_vendored.CANONICAL_FILES, fg_config.CANONICAL_VENDORED_FILES)
+        self.assertEqual(verify_vendored.verify(config_path), [])
 
     def test_restoration_is_not_new_debt(self):
         self.assertEqual(grade.grade_rows([row(restored=True, lines=1000, prior_conflicts=4)])["grade"], "S")
@@ -88,10 +115,11 @@ class GitFixture(unittest.TestCase):
         self.write("src/ws/proto_signalservice.rs", "pub struct Env;\n")
         self.write(".github/workflows/test.yml", "name: test\n")
         self.fork_base = self.commit("upstream base")
-        patch.object(baselines, "PINS", {"mollysocket": (("fork-base", self.fork_base),)}).start()
-        patch.object(baselines, "FORK_BASES", {"mollysocket": frozenset({self.fork_base})}).start()
-        patch.object(fp, "UPSTREAM_FORK_BASE", self.fork_base).start()
-        patch.object(hot, "FORK_BASE_COMMIT", self.fork_base).start()
+        patch.object(
+            fg_config,
+            "load_config",
+            return_value=config_with(pins=(("fork-base", self.fork_base),), fork_bases=(self.fork_base,)),
+        ).start()
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
@@ -147,7 +175,8 @@ class GitFixture(unittest.TestCase):
         owned_head = self.commit("add owned runtime")
         r_owned = grade.analyze(fp, self.fork_base, owned_head)
         self.assertEqual(r_owned["grade"], "A+")
-        self.assertEqual(r_owned["owned_runtime"], 2)
+        # crates/ is in fork_owned_prefixes; canonical engine counts non-fork-owned new runtime files (src/backup_offer.rs)
+        self.assertEqual(r_owned["owned_runtime"], 1)
         self.assertEqual(r_owned["paths"], 0)
 
         # Generated lockfile/proto edit -> A+ (generated=2, owned_runtime=0, paths=0)
@@ -173,7 +202,11 @@ class GitFixture(unittest.TestCase):
         self.branch("unverified-pr", self.fork_base)
         self.write("src/server.rs", "fn a() { return; }\nfn b() {}\nfn c() {}\n")
         head = self.commit("edit upstream")
-        with patch.object(baselines, "FORK_BASES", {"mollysocket": frozenset()}):
+        with patch.object(
+            fg_config,
+            "load_config",
+            return_value=config_with(pins=(("fork-base", self.fork_base),), fork_bases=()),
+        ):
             report = grade.analyze(fp, self.fork_base, head)
             clean = grade.analyze(fp, self.fork_base, self.fork_base)
         self.assertEqual(report["grade"], "?")
@@ -189,14 +222,17 @@ class GitFixture(unittest.TestCase):
         rendered = "\n".join(grade.render(report, fp.inline_code))
         self.assertIn("## Rebase burden: ~A or worse (estimate, advisory)", rendered)
 
-    def test_cargo_lock_path_advice(self):
-        self.assertEqual(grade.path_advice([row(path="Cargo.lock")]), "regenerate, don't hand-merge")
-        self.assertEqual(grade.path_advice([row(path="crates/x/Cargo.lock")]), "regenerate, don't hand-merge")
+    def test_cargo_lock_is_generated_lockfile(self):
+        self.assertTrue(CFG.paths.is_lockfile("Cargo.lock"))
+        self.assertTrue(CFG.paths.is_lockfile("crates/x/Cargo.lock"))
+        self.assertTrue(CFG.is_generated("Cargo.lock"))
+        self.assertTrue(CFG.is_generated("crates/x/Cargo.lock"))
+        self.assertFalse(CFG.is_generated("src/server.rs"))
         self.assertIsNone(grade.path_advice([row(path="src/server.rs")]))
 
     def test_missing_baseline_degrades_to_unavailable(self):
         self.branch("orphan", self.fork_base)
-        with patch.object(baselines, "PINS", {"mollysocket": ()}):
+        with patch.object(fg_config, "load_config", return_value=config_with(pins=(), fork_bases=())):
             report = grade.analyze(fp, self.fork_base, self.fork_base)
         self.assertEqual(report["grade"], "?")
         self.assertEqual(report["evidence_status"], "unavailable")
@@ -213,14 +249,30 @@ class GitFixture(unittest.TestCase):
         joined = self.git("rev-parse", "HEAD")
 
         # Ambiguous incomparable pins
-        self.assertIsNone(baselines.recover(fp, joined, "mollysocket", {"mollysocket": (("a", c1), ("b", c2))}))
+        self.assertIsNone(
+            baselines.recover(
+                fp, joined, "mollysocket", {"mollysocket": (("a", c1), ("b", c2))},
+                fork_bases=(), repository="mollyim/mollysocket",
+            )
+        )
         # Future pin is not reachable from fork_base
-        self.assertIsNone(baselines.recover(fp, self.fork_base, "mollysocket", {"mollysocket": (("a", c1),)}))
+        self.assertIsNone(
+            baselines.recover(
+                fp, self.fork_base, "mollysocket", {"mollysocket": (("a", c1),)},
+                fork_bases=(), repository="mollyim/mollysocket",
+            )
+        )
         # Unique maximal reachable pin wins
-        rec = baselines.recover(fp, c1, "mollysocket", {"mollysocket": (("base", self.fork_base), ("a", c1))})
+        rec = baselines.recover(
+            fp, c1, "mollysocket", {"mollysocket": (("base", self.fork_base), ("a", c1))},
+            fork_bases=(self.fork_base,), repository="mollyim/mollysocket",
+        )
         self.assertEqual(rec["upstream_parent"], c1)
         self.assertEqual(rec["source"], "reachable_release")
-        rec_base = baselines.recover(fp, self.fork_base, "mollysocket", {"mollysocket": (("base", self.fork_base),)})
+        rec_base = baselines.recover(
+            fp, self.fork_base, "mollysocket", {"mollysocket": (("base", self.fork_base),)},
+            fork_bases=(self.fork_base,), repository="mollyim/mollysocket",
+        )
         self.assertEqual(rec_base["source"], "fork_base")
 
     def test_shallow_history_says_how_to_recover(self):
@@ -332,9 +384,9 @@ class GitFixture(unittest.TestCase):
 
         # No recorded merge and unreachable fork base -> skip cleanly
         buf_skip = io.StringIO()
-        with patch.object(hot, "FORK_BASE_COMMIT", "0" * 40):
+        with patch.object(fg_config, "load_config", return_value=config_with(pins=(), fork_bases=("0" * 40,))):
             self.assertTrue(hot.check(self.fork_base, pr_head, "", 180, 6, 3, out=buf_skip))
-        self.assertIn("SKIP: no merged MollySocket release found", buf_skip.getvalue())
+        self.assertIn("SKIP: no verified MollySocket baseline found", buf_skip.getvalue())
 
         # No recorded merge with reachable fork base -> evaluate against fork-base
         buf = io.StringIO()
@@ -347,7 +399,7 @@ class GitFixture(unittest.TestCase):
         self.write("src/server.rs", "\n".join(f"fn h{i}() {{ if true {{}} }}" for i in range(12)) + "\n")
         pr_u0 = self.commit("big edit on u0")
         buf_u0 = io.StringIO()
-        with patch.object(hot, "FORK_BASE_COMMIT", u0):
+        with patch.object(fg_config, "load_config", return_value=config_with(pins=(("fork-base", u0),), fork_bases=(u0,))):
             self.assertFalse(hot.check(u0, pr_u0, "", 180, 6, 3, out=buf_u0))
         self.assertIn("before fork-base", buf_u0.getvalue())
         self.assertIn("FAIL: Busy upstream files", buf_u0.getvalue())
