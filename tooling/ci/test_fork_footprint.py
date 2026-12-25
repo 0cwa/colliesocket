@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+from dataclasses import replace
 import importlib.util
 import io
 import json
@@ -22,7 +23,20 @@ sys.modules[spec.name] = fp
 spec.loader.exec_module(fp)
 
 import check_upstream_hotspots as hot
+import fork_grader_config as fg_config
 import rebase_baselines as baselines
+
+
+CFG = fg_config.load_config()
+
+
+def config_with_fork_base(oid):
+    upstream = replace(
+        CFG.upstreams["mollysocket"],
+        pins=(fg_config.UpstreamPin(ref="fork-base", commit=oid),),
+        fork_bases=frozenset({oid}),
+    )
+    return replace(CFG, upstreams={**CFG.upstreams, "mollysocket": upstream})
 
 
 class ForkFootprintTests(unittest.TestCase):
@@ -86,16 +100,16 @@ class ForkFootprintTests(unittest.TestCase):
             "src/ws/proto_websocketresources.rs",
         ):
             with self.subTest(path=path):
-                self.assertIsNotNone(hot.GENERATED_PATH_RE.match(path))
+                self.assertTrue(CFG.is_generated(path))
         for path in ("Cargo.toml", "src/server.rs", "src/ws/signalwebsocket.rs"):
             with self.subTest(path=path):
-                self.assertIsNone(hot.GENERATED_PATH_RE.match(path))
+                self.assertFalse(CFG.is_generated(path))
 
     def test_sticky_comment_checks_live_shas_and_updates_only_own_bot_comment(self):
         pr = {"head": {"sha": "head-full-sha"}, "base": {"sha": "base-full-sha"}}
         comments = [
-            {"id": 1, "body": f"{fp.COMMENT_MARKER} old", "user": {"type": "Bot", "login": "other[bot]"}},
-            {"id": 2, "body": f"{fp.COMMENT_MARKER} old", "user": {"type": "Bot", "login": "github-actions[bot]"}},
+            {"id": 1, "body": f"{CFG.comment_marker} old", "user": {"type": "Bot", "login": "other[bot]"}},
+            {"id": 2, "body": f"{CFG.comment_marker} old", "user": {"type": "Bot", "login": "github-actions[bot]"}},
         ]
         requests = []
 
@@ -173,7 +187,7 @@ class ForkFootprintTests(unittest.TestCase):
         self.assertEqual(fp.inline_code("`path`"), "`` `path` ``")
         self.assertEqual(fp.inline_code("path`"), "`` path` ``")
         content = fp.bounded_comment("line\n" * 100_000)
-        self.assertTrue(content.startswith(fp.COMMENT_MARKER))
+        self.assertTrue(content.startswith(CFG.comment_marker))
         self.assertLessEqual(len(content.encode("utf-8")), fp.MAX_COMMENT_BYTES)
         self.assertIn("shortened to fit", content)
 
@@ -208,6 +222,7 @@ class ForkFootprintTests(unittest.TestCase):
         self.assertIn("queue: max", consumer)
         self.assertIn("github.run_attempt != '1'", producer)
         self.assertIn("github.event.changes.base == null", producer)
+        self.assertIn("python3 tooling/ci/verify_vendored.py", tests_wf)
         self.assertIn("python3 -m unittest discover -s tooling/ci -p 'test_*.py' -v", tests_wf)
         for wf in (producer, consumer):
             for line in wf.splitlines():
@@ -234,7 +249,7 @@ class ForkFootprintTests(unittest.TestCase):
 
     def test_post_report_validates_identity_marker_head_and_bound(self):
         base, head = "a" * 40, "b" * 40
-        good = f"{fp.COMMENT_MARKER}\nBase: `{base}` · Head: `{head}`\nok\n"
+        good = f"{CFG.comment_marker}\nBase: `{base}` · Head: `{head}`\nok\n"
         encoded = base64.b64encode(good.encode("utf-8")).decode("ascii")
         env = {
             "EXPECTED_REPOSITORY": "0cwa/colliesocket",
@@ -244,10 +259,10 @@ class ForkFootprintTests(unittest.TestCase):
         }
         with patch.dict("os.environ", env), patch.object(fp, "sticky_comment", return_value={"id": 1}) as mock_post:
             self.assertEqual(fp.post_report("0cwa/colliesocket", "9", base, head, encoded)["id"], 1)
-            mock_post.assert_called_once_with(good, base, head)
+            mock_post.assert_called_once_with(good, base, head, config=CFG)
         for bad in (
             base64.b64encode(f"Base: `{base}` · Head: `{head}`\n".encode()).decode(),
-            base64.b64encode(f"{fp.COMMENT_MARKER}\nBase: `{base}` · Head: `{'c'*40}`\n".encode()).decode(),
+            base64.b64encode(f"{CFG.comment_marker}\nBase: `{base}` · Head: `{'c'*40}`\n".encode()).decode(),
             "not-valid-base64!!!",
         ):
             with patch.dict("os.environ", env):
@@ -295,7 +310,7 @@ class ForkFootprintTests(unittest.TestCase):
                                   "head_sha": head, "head_repository": {"full_name": "fork/colliesocket"}}}
         meta = {"run_id": 42, "pr_number": 5, "run_head_sha": head,
                 "base_sha": base, "head_sha": head, "merge_sha": merge}
-        pr = {"number": 5, "head": {"sha": head, "repo": {"full_name": "fork/colliesocket"}},
+        pr = {"number": 5, "state": "open", "head": {"sha": head, "repo": {"full_name": "fork/colliesocket"}},
               "base": {"sha": base, "repo": {"full_name": "0cwa/colliesocket"}}}
 
         def open_url(req, timeout):
@@ -344,7 +359,7 @@ class ForkFootprintTests(unittest.TestCase):
             self.assertIn("report_b64=", output)
             b64 = [l.split("=", 1)[1] for l in output.splitlines() if l.startswith("report_b64=")][0]
             decoded = base64.b64decode(b64).decode("utf-8")
-            self.assertTrue(decoded.startswith(fp.COMMENT_MARKER))
+            self.assertTrue(decoded.startswith(CFG.comment_marker))
             self.assertIn(f"Base: `{base}`", decoded)
 
     def test_pr_report_writes_full_summary_before_graceful_403(self):
@@ -371,7 +386,9 @@ class ForkFootprintTests(unittest.TestCase):
         self.assertEqual(fp.provenance("src/b.rs", head, upstream, seams), "colliesocket-modified")
         self.assertEqual(fp.provenance("src/c.rs", head, upstream, seams), "upgrade-seam")
         self.assertEqual(fp.provenance("src/new.rs", head, upstream, seams), "colliesocket-original")
-        self.assertEqual(fp.provenance("docs/x.md", head, upstream, seams), "colliesocket-original")
+        self.assertEqual(fp.provenance("docs/x.md", head, upstream, seams), "mollysocket-inherited")
+        self.assertTrue(fp.is_fork_owned("docs/x.md"))
+        self.assertFalse(fp.is_upstream_owned("docs/x.md", upstream["mollysocket"]))
         self.assertEqual(fp.domain("src/push.rs")[0], "D1")
         self.assertEqual(fp.domain("src/ws/provisioning.rs")[0], "D2")
         self.assertEqual(fp.domain("src/remote_erase.rs")[0], "D3")
@@ -408,9 +425,7 @@ class ForkFootprintTests(unittest.TestCase):
                 self.assertEqual((edit.hunks, edit.replaced, edit.decisions), (1, 1, 1))
                 self.assertFalse(fp.target_policy_matches(base))
 
-                with patch.object(fp, "UPSTREAM_FORK_BASE", base), \
-                        patch.object(baselines, "PINS", {"mollysocket": (("fork-base", base),)}), \
-                        patch.object(baselines, "FORK_BASES", {"mollysocket": frozenset({base})}):
+                with patch.object(fg_config, "load_config", return_value=config_with_fork_base(base)):
                     report = fp.entanglement(base, head, history_ref=base)
                     md = fp.pr_markdown(report)
                 self.assertIn(f"Base: `{base}` · Head: `{head}`", md)
@@ -419,17 +434,14 @@ class ForkFootprintTests(unittest.TestCase):
                 self.assertIn("0 recorded MollySocket upgrades, 3 needed", md)
                 self.assertIn("Advisory only — target branch uses a different upstream check", md)
 
-                with patch.object(fp, "UPSTREAM_FORK_BASE", base), \
-                        patch.object(baselines, "PINS", {"mollysocket": (("fork-base", base),)}), \
-                        patch.object(baselines, "FORK_BASES", {"mollysocket": frozenset({base})}), \
-                        patch.object(fp, "target_policy_matches", return_value=True):
-                    with patch.object(hot, "FORK_BASE_COMMIT", "0" * 40):
+                with patch.object(fp, "target_policy_matches", return_value=True):
+                    with patch.object(fg_config, "load_config", return_value=config_with_fork_base("0" * 40)):
                         md_skip = fp.pr_markdown(report)
-                    with patch.object(hot, "FORK_BASE_COMMIT", base):
+                    with patch.object(fg_config, "load_config", return_value=config_with_fork_base(base)):
                         md_fallback = fp.pr_markdown(report)
-                self.assertIn("Upstream review skipped — no MollySocket release found", md_skip)
+                self.assertIn("Upstream review skipped — no MollySocket baseline found", md_skip)
                 self.assertIn("## Within upstream edit limits", md_fallback)
-                self.assertIn("`fork-base`", md_fallback)
+                self.assertIn(f"`fork-base@{base[:12]}`", md_fallback)
 
 
 if __name__ == "__main__":

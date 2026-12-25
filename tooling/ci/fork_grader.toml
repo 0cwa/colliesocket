@@ -1,0 +1,109 @@
+# Canonical Collie fork-grader configuration for CollieSocket.
+# See docs/SOFT-FORK-ARCHITECTURE.md for ownership and budgeting rules.
+
+repo_label = "CollieSocket"
+fork_owned_label = "CollieSocket-owned"
+provenance_prefix = "colliesocket"
+comment_marker = "<!-- colliesocket-fork-footprint -->"
+user_agent = "colliesocket-fork-footprint"
+policy_check_name = "Fork footprint (advisory)"
+reasons_env = "COLLIE_PR_BODY"
+docs_ref = "docs/SOFT-FORK-ARCHITECTURE.md"
+localization_advice = "keep CollieSocket strings in CollieSocket-owned resource files"
+
+[upstreams.mollysocket]
+repository = "mollyim/mollysocket"
+display_name = "MollySocket"
+trailers = [
+    "^Upstream: mollyim/mollysocket[ \\t]+(.+)$",
+]
+fork_bases = ["f1e10c97d4644df4d326b9d7dedb160b297d41ca"]
+
+[[upstreams.mollysocket.pins]]
+ref = "fork-base"
+commit = "f1e10c97d4644df4d326b9d7dedb160b297d41ca"
+
+[hotspot]
+primary_lineage = "mollysocket"
+source_suffixes = [".rs"]
+generated_path_regex = "^(?:(?:.*/)?Cargo\\.lock|src/ws/proto_.*\\.rs)$"
+fork_owned_prefixes = [
+    "contracts/",
+    "crates/",
+    "evidence/",
+    "formal/",
+    "fuzz/",
+    "handoff/",
+    "provenance/",
+    "tools/image/",
+    "tooling/",
+    "docs/",
+    ".github/",
+]
+fork_owned_paths = []
+decision_regex = "\\b(?:if|match|for|while|loop)\\b|&&|\\|\\|"
+days = 180
+min_commits = 6
+max_busy_hunks = 3
+max_other_hunks = 6
+max_replaced = 9
+
+[paths]
+runtime_suffixes = [".rs", ".proto", ".sql", "cargo.toml"]
+runtime_exclude_prefixes = [
+    "docs/",
+    "tooling/",
+    ".github/",
+    "contracts/",
+    "evidence/",
+    "formal/",
+    "fuzz/",
+    "handoff/",
+    "provenance/",
+]
+localization_regex = ""
+test_regex = "(?:^|/)tests/"
+non_code_advice_prefixes = []
+non_code_advice_paths = []
+lockfile_paths = []
+lockfile_names = ["Cargo.lock"]
+security_regex = "(trust|credential|secret|token|certificate|crypto|encrypt|decrypt|permission|tls|rustls|sql|auth|pin|redirect|post_allowed|unsafe)"
+manifest_filenames = ["Cargo.toml", "Cargo.lock", "build.rs"]
+catalog_paths = []
+
+[paths.domain_hints.D1]
+title = "Encrypted push, enrollment, and WebPush"
+keywords = ["push", "enrollment", "vapid", "rfc8291", "outbox"]
+
+[paths.domain_hints.D2]
+title = "Pairing, provisioning, and Signal WebSocket"
+keywords = ["pairing", "provisioning", "qrcode", "compact_offer", "signalwebsocket", "ws/"]
+
+[paths.domain_hints.D3]
+title = "Remote control, recovery, and erase"
+keywords = ["control", "recovery", "remote", "erase", "backup_offer"]
+
+[paths.domain_hints.D4]
+title = "HTTP server, CLI, database, and config"
+keywords = ["server", "cli", "db.rs", "config", "ready", "metrics", "post_allowed"]
+
+[paths.domain_hints.D5]
+title = "Build, Cargo, protobuf, TLS, and packaging"
+keywords = ["cargo", "build_", "proto", "tls", "containerfile", "kubernetes", "service", "windows-private-files"]
+
+[paths.domain_hints.D6]
+title = "MollySocket merge seams and shared files"
+keywords = [""]
+
+[vendor]
+source_repo = "0cwa/collie-release-engineering"
+commit = "18101a455dcac543b6275750af233504cbf01255"
+
+[vendor.files]
+"backtest_rebase_grade.py" = "fe58fe8d44160cd0c030d8452dd1d13848f014f0ac6a2188ee717f21358b2978"
+"check_upstream_hotspots.py" = "2d4a12363572c4991d68f00d7d52ef457714151b77a75d7c10ec1e9ba62c542e"
+"fork_footprint.py" = "071e225054b4e850847e7209c0abbb0bb99ceea46477c563346c3b646cf950fe"
+"fork_grader_config.py" = "ca3bd61d5025c7c944180f6f8d9643eb32559d4fcaefbe5437fc7dcbeedc55c7"
+"rebase_baselines.py" = "3ccb16e158b3180a1ca573fb7ffa8e205f1501963335938c52be1259a8884b9f"
+"rebase_grade.py" = "07db9e6baffdf70b4cd080fab7e13994eeff67c74225bc0ba5849bd4d08af2f0"
+"verify_vendored.py" = "5bec9d18e99b3c9be26af24240fe3b25b339a93ed139834b76ecf3253d555b3a"

@@ -4,7 +4,9 @@ CollieSocket is a downstream fork of [MollySocket](https://github.com/mollyim/mo
 
 ## Ownership boundary
 
-The fork baseline is pinned in `tooling/ci/rebase_baselines.py` to MollySocket commit `f1e10c97d4644df4d326b9d7dedb160b297d41ca` (the merge-base with `mollyim/mollysocket`). Once recorded `Upstream: mollyim/mollysocket <ref>` merge commits exist on `main`, the grader reads those recorded upstream parents directly instead of the pin.
+The fork baseline is pinned in `tooling/ci/fork_grader.toml` (under `[upstreams.mollysocket]`) to MollySocket commit `f1e10c97d4644df4d326b9d7dedb160b297d41ca` (the merge-base with `mollyim/mollysocket`). Once recorded `Upstream: mollyim/mollysocket <ref>` merge commits exist on `main`, the grader reads those recorded upstream parents directly instead of the pin.
+
+The grader scripts in `tooling/ci/` (`fork_grader_config.py`, `check_upstream_hotspots.py`, `rebase_baselines.py`, `fork_footprint.py`, `rebase_grade.py`, `backtest_rebase_grade.py`, and `verify_vendored.py`) are vendored verbatim from `0cwa/collie-release-engineering` (`tools/fork-grader`) and pinned by commit and SHA-256 in `[vendor]` / `[vendor.files]` inside `tooling/ci/fork_grader.toml`. CI runs `python3 tooling/ci/verify_vendored.py` on every change to verify those hashes match.
 
 | Owner | Paths |
 | --- | --- |
@@ -39,6 +41,7 @@ Before three recorded MollySocket upgrade merges exist on `main`, the grader sti
 Run locally with:
 
 ```sh
+python3 tooling/ci/verify_vendored.py
 python3 tooling/ci/rebase_grade.py --base origin/main --head HEAD
 python3 tooling/ci/fork_footprint.py pr-report --base origin/main --head HEAD
 ```
