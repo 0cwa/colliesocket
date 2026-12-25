@@ -1,0 +1,13 @@
+[Unit]
+Description=Generate CollieSocket VAPID key
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=sh -c '( [ -f "$CONFIGURATION_DIRECTORY/conf.toml" ] || ( umask 0022 && { echo "db = \'$COLLIESOCKET_DEFAULT_DB\'"; echo "webserver = false"; } > "$CONFIGURATION_DIRECTORY/conf.toml" ) ); ( [ -f "$CONFIGURATION_DIRECTORY/vapid.key" ] || ( colliesocket vapid gen | systemd-creds encrypt - "$CONFIGURATION_DIRECTORY/vapid.key" ) )'
+RemainAfterExit=true
+
+ConfigurationDirectory=colliesocket
+Environment=COLLIESOCKET_DEFAULT_DB=%S/colliesocket/colliesocket.db
+ProtectHome=true
+ProtectSystem=true

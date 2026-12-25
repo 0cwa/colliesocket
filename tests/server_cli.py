@@ -176,7 +176,7 @@ class Harness:
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("MOLLY_", "ROCKET_")) and key not in ("RUST_LOG", "STATE_DIRECTORY")
+            if not key.startswith(("COLLIESOCKET_", "MOLLY_", "ROCKET_")) and key not in ("RUST_LOG", "STATE_DIRECTORY")
         }
         # Long dependency selectors used to override later base-module Off
         # rules. Exercise real HTTP/worker paths with that configuration too.
@@ -225,7 +225,8 @@ class Harness:
         )
 
     def cli(self, *arguments, config=None, data=None, error=None, plain_error=None, raw=False, cwd=None, env=None):
-        command = [str(self.binary), "--config", str(config or self.config), *arguments]
+        config_args = [] if config is False else ["--config", str(config or self.config)]
+        command = [str(self.binary), *config_args, *arguments]
         try:
             result = subprocess.run(
                 command, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -545,11 +546,15 @@ class Harness:
 
     def default_database_path(self):
         self.stage = "default database path without a state directory"
-        unit = (ROOT / "mollysocket.service").read_text().splitlines()
-        for line in ["StateDirectory=mollysocket", "StateDirectoryMode=0700"]:
-            require(line in unit, "server unit does not declare its private state directory")
-        require(not any(line.startswith("WorkingDirectory=") for line in unit),
-                "server unit changes how explicit relative database paths resolve")
+        for unit_name, state_dir in [
+            ("mollysocket.service", "StateDirectory=mollysocket"),
+            ("colliesocket.service", "StateDirectory=colliesocket"),
+        ]:
+            unit = (ROOT / unit_name).read_text().splitlines()
+            for line in [state_dir, "StateDirectoryMode=0700"]:
+                require(line in unit, f"{unit_name} does not declare its private state directory")
+            require(not any(line.startswith("WorkingDirectory=") for line in unit),
+                    f"{unit_name} changes how explicit relative database paths resolve")
 
         def directory(name, mode=0o700):
             path = self.directory / name
@@ -596,9 +601,35 @@ class Harness:
                 cwd=base, env=state_env)
         migrate(base / "from-environment" / "ms.db", config=omitted, cwd=base,
                 env={**state_env, "MOLLY_DB": "from-environment/ms.db"})
+        collie_state = directory("colliesocket-env-db")
+        collie_db = collie_state / "colliesocket.db"
+        migrate(
+            collie_db,
+            config=omitted,
+            cwd=shared,
+            env={
+                **state_env,
+                "MOLLY_DB": str(unused / "ignored.db"),
+                "COLLIESOCKET_DB": str(collie_db),
+            },
+        )
+        collie_conf_state = directory("colliesocket-conf-env")
+        collie_conf_db = collie_conf_state / "colliesocket.db"
+        collie_conf = self.make_config(db=str(collie_conf_db))
+        migrate(
+            collie_conf_db,
+            config=False,
+            cwd=shared,
+            env={
+                **state_env,
+                "MOLLY_CONF": str(omitted),
+                "COLLIESOCKET_CONF": str(collie_conf),
+            },
+        )
         for config, extra in [
             (self.make_config(db="./mollysocket.db"), {}),
             (omitted, {"MOLLY_DB": "./mollysocket.db"}),
+            (omitted, {"COLLIESOCKET_DB": "./colliesocket.db"}),
         ]:
             self.cli("migrate", config=config, cwd=shared, env={**state_env, **extra}, error="unsafe_file")
         require(not list(unused.iterdir()), "STATE_DIRECTORY overrode an explicit database path")

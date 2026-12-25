@@ -1,7 +1,11 @@
-db = '/opt/mollysocket/mollysocket.db'
+# CollieSocket configuration sample.
+# Environment variables use the COLLIESOCKET_* prefix (for example COLLIESOCKET_CONF,
+# COLLIESOCKET_DB, COLLIESOCKET_VAPID_KEY_FILE). MOLLY_* remains supported as a
+# backwards-compatible alias.
+db = '/var/lib/colliesocket/colliesocket.db'
 allowed_endpoints = ['*']
 allowed_uuids = ['*']
-webserver = true
+webserver = false
 port = 8020
 
 # CollieSocket v1: private enrollment; no HTTP registration.
