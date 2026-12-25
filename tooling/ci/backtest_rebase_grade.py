@@ -268,8 +268,8 @@ def summarize(results):
     for result in results:
         if "error" in result:
             continue
-        ungraded = result["grade"] == "?" or result.get("evidence_status") != "full"
-        row = grades.setdefault("?" if ungraded else result["lineage_grade"],
+        graded = result["grade"] != "?" and result.get("evidence_status", "full") in {"full", "fork_base"}
+        row = grades.setdefault(result["lineage_grade"] if graded else "?",
                                 Counter(pairs=0, added_conflicts=0, changed_regions=0, unknown_regions=0))
         row["pairs"] += 1
         row["added_conflicts"] += bool(result["added"])
@@ -304,7 +304,7 @@ def outcome_table(results, history):
         if pair in pairs or "error" in result or "magnitude" not in result:
             raise ValueError(f"PR #{pair[0]} ({pair[1]}) is duplicated, failed or has no magnitude")
         pairs.add(pair)
-        if result["grade"] == "?" or result.get("evidence_status") != "full":
+        if result["grade"] == "?" or result.get("evidence_status", "full") not in {"full", "fork_base"}:
             continue
         lineage = lineages.setdefault(result["lineage"], {"upgrades": set(), "grades": {}})
         lineage["upgrades"].add(result["upgrade"])

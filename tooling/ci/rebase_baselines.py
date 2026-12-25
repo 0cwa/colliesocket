@@ -15,6 +15,11 @@ PINS = {
         ("fork-base", "f1e10c97d4644df4d326b9d7dedb160b297d41ca"),
     ),
 }
+# Verified exact fork bases with zero intervening upstream imports before the
+# first recorded integration merge.
+FORK_BASES = {
+    "mollysocket": frozenset({"f1e10c97d4644df4d326b9d7dedb160b297d41ca"}),
+}
 REPOSITORY = {"mollysocket": "mollyim/mollysocket"}
 DISPLAY_NAMES = {"mollysocket": "MollySocket"}
 
@@ -48,5 +53,6 @@ def recover(fp, origin, kind, pins=None):
     if not maxima or len({oid for _, oid in maxima}) != 1:
         return None
     tag, oid = maxima[-1]
+    source = "fork_base" if oid in FORK_BASES.get(kind, ()) else "reachable_release"
     return {"kind": kind, "repository": REPOSITORY[kind], "ref": tag, "upstream_parent": oid,
-            "source": "reachable_release"}
+            "source": source}

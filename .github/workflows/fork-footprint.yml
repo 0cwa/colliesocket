@@ -17,6 +17,7 @@ jobs:
     name: Generate trusted advisory and record pull request revision
     if: ${{ github.event.action != 'edited' || github.event.changes.base != null }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

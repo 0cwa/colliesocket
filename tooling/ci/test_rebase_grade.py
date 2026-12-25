@@ -89,6 +89,7 @@ class GitFixture(unittest.TestCase):
         self.write(".github/workflows/test.yml", "name: test\n")
         self.fork_base = self.commit("upstream base")
         patch.object(baselines, "PINS", {"mollysocket": (("fork-base", self.fork_base),)}).start()
+        patch.object(baselines, "FORK_BASES", {"mollysocket": frozenset({self.fork_base})}).start()
         patch.object(fp, "UPSTREAM_FORK_BASE", self.fork_base).start()
         patch.object(hot, "FORK_BASE_COMMIT", self.fork_base).start()
 
@@ -128,9 +129,10 @@ class GitFixture(unittest.TestCase):
         docs_head = self.commit("docs + workflow")
         r_docs = grade.analyze(fp, self.fork_base, docs_head)
         self.assertEqual(r_docs["grade"], "S")
-        self.assertEqual(r_docs["evidence_status"], "recovered")
+        self.assertEqual(r_docs["evidence_status"], "fork_base")
         self.assertEqual(r_docs["confidence"], "low")
-        self.assertTrue(any("pinned fork base" in n for n in r_docs["confidence_notes"]))
+        self.assertEqual(r_docs["baseline_evidence"]["mollysocket"]["source"], "fork_base")
+        self.assertTrue(any("verified exact fork base" in n for n in r_docs["confidence_notes"]))
         self.assertIn("0 recorded MollySocket upgrades, 3 needed", r_docs["confidence_notes"])
         rendered = "\n".join(grade.render(r_docs, fp.inline_code))
         self.assertIn("## Rebase burden: S (advisory)", rendered)
@@ -167,6 +169,31 @@ class GitFixture(unittest.TestCase):
         self.assertEqual(r_up["lineages"]["mollysocket"]["grade"], "A")
         self.assertEqual(r_up["paths"], 1)
 
+    def test_unverified_reachable_release_pin_degrades_to_question_mark(self):
+        self.branch("unverified-pr", self.fork_base)
+        self.write("src/server.rs", "fn a() { return; }\nfn b() {}\nfn c() {}\n")
+        head = self.commit("edit upstream")
+        with patch.object(baselines, "FORK_BASES", {"mollysocket": frozenset()}):
+            report = grade.analyze(fp, self.fork_base, head)
+            clean = grade.analyze(fp, self.fork_base, self.fork_base)
+        self.assertEqual(report["grade"], "?")
+        self.assertEqual(report["observed_grade"], "A")
+        self.assertEqual(report["estimated_grade"], "A")
+        self.assertEqual(report["evidence_status"], "recovered")
+        self.assertEqual(report["confidence"], "low")
+        self.assertEqual(report["baseline_evidence"]["mollysocket"]["source"], "reachable_release")
+        self.assertIn("MollySocket release fork-base is a reachable snapshot, not an exact recorded integration",
+                      report["confidence_notes"])
+        self.assertEqual((clean["grade"], clean["observed_grade"], clean["estimated_grade"], clean["evidence_status"]),
+                         ("?", "S", "A", "recovered"))
+        rendered = "\n".join(grade.render(report, fp.inline_code))
+        self.assertIn("## Rebase burden: ~A or worse (estimate, advisory)", rendered)
+
+    def test_cargo_lock_path_advice(self):
+        self.assertEqual(grade.path_advice([row(path="Cargo.lock")]), "regenerate, don't hand-merge")
+        self.assertEqual(grade.path_advice([row(path="crates/x/Cargo.lock")]), "regenerate, don't hand-merge")
+        self.assertIsNone(grade.path_advice([row(path="src/server.rs")]))
+
     def test_missing_baseline_degrades_to_unavailable(self):
         self.branch("orphan", self.fork_base)
         with patch.object(baselines, "PINS", {"mollysocket": ()}):
@@ -192,6 +219,9 @@ class GitFixture(unittest.TestCase):
         # Unique maximal reachable pin wins
         rec = baselines.recover(fp, c1, "mollysocket", {"mollysocket": (("base", self.fork_base), ("a", c1))})
         self.assertEqual(rec["upstream_parent"], c1)
+        self.assertEqual(rec["source"], "reachable_release")
+        rec_base = baselines.recover(fp, self.fork_base, "mollysocket", {"mollysocket": (("base", self.fork_base),)})
+        self.assertEqual(rec_base["source"], "fork_base")
 
     def test_shallow_history_says_how_to_recover(self):
         with patch.object(hot, "git", return_value="true\n"):
@@ -265,6 +295,7 @@ class GitFixture(unittest.TestCase):
             lines = grade.track_record(report)
             self.assertEqual(len(lines), 1)
             self.assertIn("MollySocket track record: 3 of 12 earlier PRs graded A", lines[0])
+            self.assertEqual(len(grade.track_record({**report, "evidence_status": "fork_base"})), 1)
             self.assertEqual(grade.track_record({**report, "evidence_status": "recovered"}), [])
 
     def test_upgrade_pr_prints_runnable_integrations_command(self):
@@ -372,13 +403,18 @@ class GitFixture(unittest.TestCase):
             "evidence_status": "full", "lineage_grade": "A", "magnitude": mag,
             "added": ["src/server.rs"], "shared_regions_changed": [], "shared_regions_unknown": [],
         }
-        table = backtest.outcome_table([recovered_row, full_row], self.fork_base)
-        self.assertEqual(table["lineages"]["mollysocket"]["grades"]["A"]["measured"], 1)
-        self.assertEqual(table["lineages"]["mollysocket"]["grades"]["A"]["more_work"], 1)
-        summary = backtest.summarize([recovered_row, full_row])
+        fork_base_row = {
+            "pr": 3, "lineage": "mollysocket", "upgrade": u1, "grade": "A",
+            "evidence_status": "fork_base", "lineage_grade": "A", "magnitude": mag,
+            "added": ["src/server.rs"], "shared_regions_changed": [], "shared_regions_unknown": [],
+        }
+        table = backtest.outcome_table([recovered_row, full_row, fork_base_row], self.fork_base)
+        self.assertEqual(table["lineages"]["mollysocket"]["grades"]["A"]["measured"], 2)
+        self.assertEqual(table["lineages"]["mollysocket"]["grades"]["A"]["more_work"], 2)
+        summary = backtest.summarize([recovered_row, full_row, fork_base_row])
         self.assertEqual(summary["ungraded"], 1)
         self.assertEqual(summary["by_lineage_grade"]["?"]["pairs"], 1)
-        self.assertEqual(summary["by_lineage_grade"]["A"]["pairs"], 1)
+        self.assertEqual(summary["by_lineage_grade"]["A"]["pairs"], 2)
 
 
 if __name__ == "__main__":

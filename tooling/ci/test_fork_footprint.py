@@ -267,6 +267,28 @@ class ForkFootprintTests(unittest.TestCase):
             self.assertIsNone(fp.validate_workflow_run(event, meta, "0cwa/colliesocket", "tok"))
             mock_run.assert_not_called()
 
+    def test_validate_workflow_run_handles_deleted_fork_repo_none(self):
+        base, head, merge = "a" * 40, "b" * 40, "c" * 40
+        event = {"workflow_run": {"id": 42, "event": "pull_request", "head_branch": "feat",
+                                  "head_sha": head, "head_repository": {"full_name": "fork/colliesocket"}}}
+        meta = {"run_id": 42, "pr_number": 5, "run_head_sha": head,
+                "base_sha": base, "head_sha": head, "merge_sha": merge}
+        deleted_pr = {"number": 5, "head": {"sha": head, "repo": None},
+                      "base": {"sha": base, "repo": {"full_name": "0cwa/colliesocket"}}}
+        with patch.object(fp, "urlopen", return_value=self.Response([deleted_pr])), \
+                patch.object(fp.subprocess, "run") as mock_run:
+            self.assertIsNone(fp.validate_workflow_run(event, meta, "0cwa/colliesocket", "tok"))
+            mock_run.assert_not_called()
+
+        matching_pr = {"number": 5, "head": {"sha": head, "repo": {"full_name": "fork/colliesocket"}},
+                       "base": {"sha": base, "repo": {"full_name": "0cwa/colliesocket"}}}
+        responses = [self.Response([matching_pr]), self.Response(deleted_pr)]
+        with patch.object(fp, "urlopen", side_effect=lambda req, timeout: responses.pop(0)), \
+                patch.object(fp, "git", return_value=b"false\n"), \
+                patch.object(fp.subprocess, "run"), \
+                patch.object(fp.subprocess, "check_output", side_effect=[merge + "\n", f"{base} {head}\n"]):
+            self.assertIsNone(fp.validate_workflow_run(event, meta, "0cwa/colliesocket", "tok"))
+
     def test_validate_workflow_run_unshallows_when_shallow_and_validates(self):
         base, head, merge = "a" * 40, "b" * 40, "c" * 40
         event = {"workflow_run": {"id": 42, "event": "pull_request", "head_branch": "feat",
@@ -387,7 +409,8 @@ class ForkFootprintTests(unittest.TestCase):
                 self.assertFalse(fp.target_policy_matches(base))
 
                 with patch.object(fp, "UPSTREAM_FORK_BASE", base), \
-                        patch.object(baselines, "PINS", {"mollysocket": (("fork-base", base),)}):
+                        patch.object(baselines, "PINS", {"mollysocket": (("fork-base", base),)}), \
+                        patch.object(baselines, "FORK_BASES", {"mollysocket": frozenset({base})}):
                     report = fp.entanglement(base, head, history_ref=base)
                     md = fp.pr_markdown(report)
                 self.assertIn(f"Base: `{base}` · Head: `{head}`", md)
@@ -398,6 +421,7 @@ class ForkFootprintTests(unittest.TestCase):
 
                 with patch.object(fp, "UPSTREAM_FORK_BASE", base), \
                         patch.object(baselines, "PINS", {"mollysocket": (("fork-base", base),)}), \
+                        patch.object(baselines, "FORK_BASES", {"mollysocket": frozenset({base})}), \
                         patch.object(fp, "target_policy_matches", return_value=True):
                     with patch.object(hot, "FORK_BASE_COMMIT", "0" * 40):
                         md_skip = fp.pr_markdown(report)

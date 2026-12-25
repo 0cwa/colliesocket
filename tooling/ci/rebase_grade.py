@@ -139,6 +139,9 @@ def analyze(fp, base, head, cache=None):
         return {"grade": "?", "reason": "No verified reachable upstream baseline", "base": base, "head": head,
                 "lineages": {}, "baseline_evidence": {}, "evidence_status": "unavailable"}
     full = set(refs) == set(lineages) and all(e["source"] == "recorded_merge" for e in evidence.values())
+    exact = set(refs) == set(lineages) and all(
+        e["source"] in {"recorded_merge", "fork_base"} for e in evidence.values()
+    )
 
     def tree(ref):
         return cached(("tree", ref), lambda: tree_entries(fp, ref))
@@ -227,20 +230,22 @@ def analyze(fp, base, head, cache=None):
             notes.append(f"{name} baseline missing")
             continue
         if evidence[kind]["source"] == "reachable_release":
-            notes.append(f"{name} baseline {evidence[kind]['ref']} ({evidence[kind]['upstream_parent'][:12]}) is the pinned fork base, not a recorded upgrade merge")
+            notes.append(f"{name} release {evidence[kind]['ref']} is a reachable snapshot, not an exact recorded integration")
+        elif evidence[kind]["source"] == "fork_base":
+            notes.append(f"{name} release {evidence[kind]['ref']} is a verified exact fork base, not a recorded merge commit")
         if len(merges) < MIN_CONFIDENT_UPGRADES:
             notes.append(f"{len(merges)} recorded {name} "
                          f"{'upgrade' if len(merges) == 1 else 'upgrades'}, {MIN_CONFIDENT_UPGRADES} needed")
-    # Single-upstream repos with a verified reachable fork base emit real S-F
-    # grades directly (with confidence: "low" and honest confidence_notes).
-    # Track record remains gated on evidence_status == "full".
-    if set(refs) == set(lineages):
-        evidence_status = "full" if full else "recovered"
-    else:
+    # Recorded merges and verified exact fork bases emit authoritative S-F grades.
+    # Unverified reachable release pins only prove ancestry and degrade to '?' with
+    # an estimated grade floor of A.
+    evidence_status = "full" if full else ("fork_base" if exact else "recovered")
+    if not exact:
         estimate = GRADES[max(GRADES.index(total["grade"]), GRADES.index("A"))]
+        reason = ("Incomplete integration provenance" if set(refs) != set(lineages)
+                  else "Reachable release pin is not a verified exact fork base")
         total = {**total, "grade": "?", "estimated_grade": estimate,
-                 "observed_grade": total["grade"], "reason": "Incomplete integration provenance"}
-        evidence_status = "partial"
+                 "observed_grade": total["grade"], "reason": reason}
     return {**total, "baseline_evidence": evidence,
             "evidence_status": evidence_status,
             "base": base, "head": head, "origin": origin, "rubric": RUBRIC,
@@ -366,7 +371,7 @@ def track_record(report):
         return []
     try:
         table = json.loads(OUTCOMES_PATH.read_text(encoding="utf-8"))
-        if report["evidence_status"] != "full" or table["rubric"] != report["rubric"]:
+        if report["evidence_status"] not in {"full", "fork_base"} or table["rubric"] != report["rubric"]:
             return []
         lines = []
         for kind, lineage in report["lineages"].items():
@@ -387,6 +392,8 @@ def path_advice(rows):
     """Suggest the most useful next step for one path. A prompt for review, not a required fix."""
     if any(r["opaque"] for r in rows):
         return "Git cannot show this change as text, so check it by hand"
+    if any(r["path"] == "Cargo.lock" or r["path"].endswith("/Cargo.lock") for r in rows):
+        return "regenerate, don't hand-merge"
     if any(r["copied"] for r in rows):
         return "this copies an upstream file; call the original through a small hook if possible"
     if any(r["localization"] for r in rows):

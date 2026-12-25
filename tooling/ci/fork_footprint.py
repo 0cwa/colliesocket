@@ -874,7 +874,7 @@ def validate_workflow_run(event, meta, repository, token):
     with urlopen(Request(url, headers=headers), timeout=20) as response:
         prs = json.load(response)
     matches = [pr for pr in prs if pr.get("head", {}).get("sha") == run_head and
-               pr.get("head", {}).get("repo", {}).get("full_name") == head_repo and
+               (pr.get("head", {}).get("repo") or {}).get("full_name") == head_repo and
                pr.get("base", {}).get("repo", {}).get("full_name") == repository]
     if len(matches) != 1:
         return None
@@ -903,7 +903,7 @@ def validate_workflow_run(event, meta, repository, token):
     pr_url = f"https://api.github.com/repos/{repository}/pulls/{number}"
     with urlopen(Request(pr_url, headers=headers), timeout=20) as response:
         live_pr = json.load(response)
-    if (live_pr.get("number") != number or live_pr.get("head", {}).get("repo", {}).get("full_name") != head_repo or
+    if (live_pr.get("number") != number or (live_pr.get("head", {}).get("repo") or {}).get("full_name") != head_repo or
             live_pr.get("base", {}).get("repo", {}).get("full_name") != repository or
             live_pr.get("base", {}).get("sha") != meta["base_sha"] or
             live_pr.get("head", {}).get("sha") != meta["head_sha"]):
