@@ -39,6 +39,8 @@ jobs:
       - run: python3 contracts/backup-offer/v1/tools/conformance.py
       - name: QR pairing v1 conformance
         run: python3 contracts/pairing/v1/tools/conformance.py
+      - name: Fork grader and footprint unit tests
+        run: python3 -m unittest discover -s tooling/ci -p 'test_*.py' -v
       - name: Clippy for the push crate, tests and fixture generator
         run: cargo +1.90.0 clippy --locked --manifest-path crates/colliesocket-push/Cargo.toml --all-targets --no-deps -- -D warnings
       - name: Published vector and independent decryption
