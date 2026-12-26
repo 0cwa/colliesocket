@@ -9,6 +9,7 @@ use crate::config;
 mod backup;
 mod connection;
 mod enrollment;
+mod init;
 mod pairing;
 mod push;
 mod qrcode;
@@ -71,6 +72,8 @@ enum Command {
         #[command(subcommand)]
         command: remote::RemoteCommand,
     },
+    /// Bootstrap private config, VAPID key, state directory, and optional systemd user unit.
+    Init(init::InitArgs),
     /// Apply transactional schema migrations.
     Migrate {},
     /// Probe private loopback readiness.
@@ -233,9 +236,15 @@ pub async fn cli() {
 
     log::debug!("env_logger initialized");
 
+    if let Command::Init(args) = &cli.command {
+        print_result(init::run(args, cli.config.as_deref()).await);
+        return;
+    }
+
     config::load_config(cli.config);
 
     match &cli.command {
+        Command::Init(_) => unreachable!("handled before config::load_config"),
         Command::Server {} => server::server().await,
         Command::QRCode { command } => qrcode::qrcode(command),
         Command::Connection { command } => connection::connection(command).await,
@@ -266,6 +275,13 @@ pub async fn cli() {
 
 pub fn print_result(result: Result<serde_json::Value, &'static str>) {
     print_outcome(result.map_err(|code| serde_json::json!({"error":code})));
+}
+
+#[cfg(unix)]
+pub(crate) fn parse_config_from_argv(argv: &[std::ffi::OsString]) -> Result<Option<PathBuf>, ()> {
+    Cli::try_parse_from(argv)
+        .map(|cli| cli.config)
+        .map_err(|_| ())
 }
 
 fn print_outcome(result: Result<serde_json::Value, serde_json::Value>) {

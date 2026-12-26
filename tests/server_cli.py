@@ -1731,6 +1731,66 @@ class Harness:
         self.remote_erase()
         self.receiver_fanout()
         self.backup_offer()
+        self.init_bootstrap()
+
+    def init_bootstrap(self):
+        self.stage = "init command bootstraps private config, VAPID key, state dir, and user unit"
+        init_root = self.directory / "init-bootstrap"
+        init_root.mkdir(mode=0o700)
+        xdg_config = init_root / "xdg-config"
+        xdg_data = init_root / "xdg-data"
+        xdg_config.mkdir(mode=0o700)
+        xdg_data.mkdir(mode=0o700)
+        xdg_env = {"XDG_CONFIG_HOME": str(xdg_config), "XDG_DATA_HOME": str(xdg_data)}
+        port = 18021
+        first = self.cli(
+            "init",
+            "--ready-port", str(port),
+            "--systemd-user",
+            config=False,
+            env=xdg_env,
+        )
+        require(first["created"] == ["config_dir", "state_dir", "vapid_key_file", "config_file", "systemd_user_unit"],
+                f"unexpected init created list: {first}")
+        require(first["kept"] == [], f"unexpected init kept list: {first}")
+        config_dir = Path(first["config_dir"])
+        state_dir = Path(first["state_dir"])
+        conf_path = Path(first["config_file"])
+        vapid_path = Path(first["vapid_key_file"])
+        unit_path = Path(first["systemd_user_unit"])
+        require(conf_path.name == "config.toml", f"expected config.toml, got {conf_path}")
+        require(stat.S_IMODE(config_dir.stat().st_mode) == 0o700, "init config dir must be 0700")
+        require(stat.S_IMODE(state_dir.stat().st_mode) == 0o700, "init state dir must be 0700")
+        require(stat.S_IMODE(conf_path.stat().st_mode) == 0o600, "init config.toml must be 0600")
+        require(stat.S_IMODE(vapid_path.stat().st_mode) == 0o600, "init vapid.key must be 0600")
+        require(unit_path.is_file(), "init must create systemd user unit")
+        conf_text = conf_path.read_text()
+        require("webserver = false" in conf_text and f"ready_port = {port}" in conf_text,
+                "init config.toml missing expected defaults")
+        vapid_secret = vapid_path.read_text().strip()
+        require(len(vapid_secret) >= 32, "init must write a valid VAPID private key")
+        for blob in self.outputs:
+            require(vapid_secret.encode() not in blob, "init leaked VAPID private key in output")
+        # Bare migrate (without -c) must discover XDG config.toml and create colliesocket.db in state_dir.
+        migrated = self.cli("migrate", config=False, env=xdg_env)
+        require(migrated["schema_version"] == 8, f"unexpected schema_version: {migrated}")
+        db_path = Path(first["db"])
+        require(db_path.is_file() and stat.S_IMODE(db_path.stat().st_mode) == 0o600, "migrate must create 0600 db")
+        require(not (self.directory / "mollysocket.db").exists(), "bare migrate fell back to ./mollysocket.db")
+        # Re-running init with default ready_port must preserve existing files and report the kept config's port.
+        second = self.cli(
+            "init",
+            "--systemd-user",
+            config=False,
+            env=xdg_env,
+        )
+        require(second["created"] == [], f"second init unexpectedly created items: {second}")
+        require(second["ready_port"] == port, f"second init did not report kept ready_port: {second}")
+        require("vapid_key_file" in second["kept"] and "config_file" in second["kept"] and "db" in second["kept"],
+                f"second init did not preserve existing files: {second}")
+        require(vapid_path.read_text().strip() == vapid_secret, "second init overwrote vapid.key")
+        require(conf_path.read_text() == conf_text, "second init overwrote config.toml")
+        self.mark("init creates 0700/0600 config, VAPID key, state dir, and user unit idempotently without leaking secrets")
 
 
 def main():

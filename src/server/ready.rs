@@ -172,16 +172,17 @@ mod inherited {
 }
 
 pub async fn probe() -> Result<(), &'static str> {
+    probe_port(config::get_ready_port()).await
+}
+
+pub async fn probe_port(port: u16) -> Result<(), &'static str> {
     let response = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|_| "state_unavailable")?
-        .get(format!(
-            "http://127.0.0.1:{}/readyz",
-            config::get_ready_port()
-        ))
+        .get(format!("http://127.0.0.1:{port}/readyz"))
         .send()
         .await
         .map_err(|_| "state_unavailable")?;
