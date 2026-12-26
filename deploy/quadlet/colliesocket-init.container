@@ -1,0 +1,17 @@
+[Unit]
+Description=CollieSocket one-shot private config and VAPID bootstrap
+
+[Container]
+# Replace <tag> with a published release tag (or a locally built image from tools/image/build.sh).
+Image=ghcr.io/0cwa/colliesocket:<tag>
+User=10001:10001
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+Exec=init --config-dir /etc/colliesocket --state-dir /var/lib/colliesocket --ready-port 8021
+Volume=colliesocket-config.volume:/etc/colliesocket:Z
+Volume=colliesocket-state.volume:/var/lib/colliesocket:Z
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes

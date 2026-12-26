@@ -1,0 +1,13 @@
+# Optional Caddy reverse-proxy example for CollieSocket discovery/status.
+#
+# By default CollieSocket runs with `webserver = false` and exposes no ports.
+# In containers, set `COLLIESOCKET_WEBSERVER=true` and `COLLIESOCKET_HOST=0.0.0.0`
+# with host port forwarding bound to `127.0.0.1:8020:8020` (on bare metal, set
+# `webserver = true` and `host = "127.0.0.1"`). The reverse proxy is NEVER an
+# encrypted enrollment endpoint; enroll receivers via private import or local pairing.
+
+push.example.com {
+    reverse_proxy 127.0.0.1:8020 {
+        header_up Host {host}
+    }
+}

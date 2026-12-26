@@ -1,0 +1,70 @@
+# Turnkey CollieSocket deployment for Docker Compose.
+# (For rootless Podman, use the systemd Quadlet units in deploy/quadlet/ instead,
+# because podman-compose does not enforce service_completed_successfully exit codes.)
+#
+# Defaults:
+# - Non-root UID/GID 10001:10001, read-only rootfs, all capabilities dropped.
+# - First-run VAPID key and config.toml are generated automatically and idempotently
+#   by `colliesocket init` without ever overwriting an existing key, config, or DB.
+# - `webserver = false` and private loopback readiness (`colliesocket ready`) with
+#   no host ports exposed by default.
+#
+# Usage:
+#   export COLLIESOCKET_IMAGE=ghcr.io/0cwa/colliesocket:<tag>
+#   docker compose -f deploy/compose.yml up -d
+#   docker compose -f deploy/compose.yml ps
+
+services:
+  colliesocket-init:
+    image: ${COLLIESOCKET_IMAGE:?Set COLLIESOCKET_IMAGE to a published ghcr.io/0cwa/colliesocket:<tag> or locally built image}
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    command:
+      - init
+      - --config-dir
+      - /etc/colliesocket
+      - --state-dir
+      - /var/lib/colliesocket
+      - --ready-port
+      - "8021"
+    volumes:
+      - colliesocket_config:/etc/colliesocket
+      - colliesocket_state:/var/lib/colliesocket
+
+  colliesocket:
+    image: ${COLLIESOCKET_IMAGE:?Set COLLIESOCKET_IMAGE to a published ghcr.io/0cwa/colliesocket:<tag> or locally built image}
+    depends_on:
+      colliesocket-init:
+        condition: service_completed_successfully
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    environment:
+      COLLIESOCKET_CONF: /etc/colliesocket/config.toml
+      RUST_LOG: info
+    command:
+      - server
+    volumes:
+      - colliesocket_config:/etc/colliesocket:ro
+      - colliesocket_state:/var/lib/colliesocket
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,size=16m
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/colliesocket", "ready"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  colliesocket_config:
+  colliesocket_state:
