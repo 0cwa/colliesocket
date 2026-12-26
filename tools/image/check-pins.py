@@ -51,7 +51,10 @@ def main():
     require({pin["role"] for pin in pins["images"]} == set(EXPECTED), "image roles")
     require(len(pins["images"]) == len(EXPECTED), "duplicate image role")
     recipe = (ROOT / "Containerfile.colliesocket").read_text()
-    workflow = (ROOT / ".github/workflows/test.yml").read_text()
+    workflows = [
+        (ROOT / ".github/workflows/test.yml").read_text(),
+        (ROOT / ".github/workflows/colliesocket-release.yml").read_text(),
+    ]
     for pin in pins["images"]:
         require(pin["repository"] == EXPECTED[pin["role"]], "official image repository")
         require(re.fullmatch(r"sha256:[0-9a-f]{64}", pin["index_digest"]) is not None, "digest syntax")
@@ -74,14 +77,21 @@ def main():
         reference = pin["repository"] + ":" + pin["tag"] + "@" + pin["index_digest"]
         if pin["role"] == "frontend":
             reference = reference.removeprefix("docker.io/")
-        require(reference in (workflow if pin["role"] == "buildkit" else recipe), "recipe image pin")
+        if pin["role"] == "buildkit":
+            for wf in workflows:
+                require(reference in wf, "workflow buildkit pin")
+        else:
+            require(reference in recipe, "recipe image pin")
+            if pin["role"] == "builder":
+                require(reference in workflows[1], "release workflow builder pin")
         if args.online:
             require(fetch(pin) == raw, "registry bytes differ from committed evidence")
     allowed_actions = {item["repository"]: item["commit"] for item in pins["actions"]}
-    for repository, commit in re.findall(r"uses:\s+([A-Za-z0-9_./-]+)@([A-Za-z0-9_.-]+)", workflow):
-        require(allowed_actions.get(repository) == commit, "unverified CI action pin")
-        require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "floating CI action")
-    require(pins["buildx"]["version"] in workflow, "Buildx version pin")
+    for wf in workflows:
+        for repository, commit in re.findall(r"uses:\s+([A-Za-z0-9_./-]+)@([A-Za-z0-9_.-]+)", wf):
+            require(allowed_actions.get(repository) == commit, "unverified CI action pin")
+            require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "floating CI action")
+        require(pins["buildx"]["version"] in wf, "Buildx version pin")
     print(json.dumps({"result": "PASS", "registry_indexes": len(pins["images"]),
                       "architectures": ["linux/amd64", "linux/arm64"],
                       "online": args.online, "image_build": "NOT RUN"}, indent=2))

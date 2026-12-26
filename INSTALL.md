@@ -16,9 +16,23 @@ The service will run with a dedicated account, so create it:
 
 #### Install the binary
 
-Build CollieSocket from this repository. The upstream MollySocket releases and `cargo install mollysocket` install MollySocket, not CollieSocket. This repository does not currently publish releases. For a locally built container candidate, see [docs/IMAGE.md](docs/IMAGE.md).
+**Option 1: Pre-built Linux binary (recommended)**
 
-Install [Rust and Cargo](https://www.rust-lang.org/tools/install) and the system build dependencies, including a C compiler, pkg-config and OpenSSL development headers (for example, `build-essential pkg-config libssl-dev` on Debian). The repository pins Rust 1.90.0 in `rust-toolchain.toml`.
+Tagged CollieSocket releases publish pre-built `linux-amd64` and `linux-arm64` archives (targeting Linux glibc 2.36+ — Debian 12+, Ubuntu 24.04+, Fedora 38+, RHEL 10+; not musl/Alpine — with OpenSSL 3 statically linked so host OpenSSL versions do not break execution) plus `SHA256SUMS` on [GitHub Releases](https://github.com/0cwa/colliesocket/releases):
+
+```console
+$ VERSION=v1.7.1-collie.1 # replace with the latest tag from GitHub Releases
+$ ARCH=amd64              # or arm64
+$ curl -fLO "https://github.com/0cwa/colliesocket/releases/download/${VERSION}/colliesocket-${VERSION}-linux-${ARCH}.tar.gz"
+$ curl -fLO "https://github.com/0cwa/colliesocket/releases/download/${VERSION}/SHA256SUMS"
+$ sha256sum --ignore-missing -c SHA256SUMS
+$ tar -xzf "colliesocket-${VERSION}-linux-${ARCH}.tar.gz"
+# install -m 0755 "colliesocket-${VERSION}-linux-${ARCH}/colliesocket" /usr/local/bin/colliesocket
+```
+
+**Option 2: Build from source**
+
+The upstream MollySocket releases and `cargo install mollysocket` install MollySocket, not CollieSocket. To build CollieSocket from source instead, install [Rust and Cargo](https://www.rust-lang.org/tools/install) and the system build dependencies, including a C compiler, pkg-config and OpenSSL development headers (for example, `build-essential pkg-config libssl-dev` on Debian). The repository pins Rust 1.90.0 in `rust-toolchain.toml`.
 
 ```console
 $ git clone https://github.com/0cwa/colliesocket.git
@@ -48,9 +62,12 @@ Pass `--config-dir`, `--state-dir`, or `-c <path>` to customize locations (for e
 
 ## Install systemd services (system-wide)
 
-From the same checkout, install the two CollieSocket service units and reload systemd:
+Install the two CollieSocket service units from either the extracted release directory (`colliesocket-${VERSION}-linux-${ARCH}/`) or the repository checkout, then reload systemd:
 
 ```console
+# From the extracted release archive:
+# install -m 0644 "colliesocket-${VERSION}-linux-${ARCH}/colliesocket.service" "colliesocket-${VERSION}-linux-${ARCH}/colliesocket-vapid.service" /etc/systemd/system/
+# Or from a source checkout:
 # install -m 0644 colliesocket.service colliesocket-vapid.service /etc/systemd/system/
 # systemctl daemon-reload
 ```
