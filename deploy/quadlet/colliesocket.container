@@ -1,0 +1,32 @@
+[Unit]
+Description=CollieSocket encrypted push relay
+After=network-online.target colliesocket-init.service
+Wants=network-online.target
+Requires=colliesocket-init.service
+
+[Container]
+# Replace <tag> with a published release tag (or a locally built image from tools/image/build.sh).
+Image=ghcr.io/0cwa/colliesocket:<tag>
+User=10001:10001
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+Environment=COLLIESOCKET_CONF=/etc/colliesocket/config.toml
+Environment=RUST_LOG=info
+Exec=server
+Volume=colliesocket-config.volume:/etc/colliesocket:ro,Z
+Volume=colliesocket-state.volume:/var/lib/colliesocket:Z
+Tmpfs=/tmp:noexec,nosuid,nodev,size=16m
+HealthCmd=/usr/local/bin/colliesocket ready
+HealthInterval=10s
+HealthTimeout=3s
+HealthStartPeriod=10s
+HealthRetries=3
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

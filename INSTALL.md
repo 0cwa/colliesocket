@@ -1,6 +1,6 @@
 # Install CollieSocket
 
-Use this guide to install CollieSocket as a systemd service. For a container build, see the [CollieSocket image guide](docs/IMAGE.md). The repository's [Compose example](docker-compose.yml) runs upstream MollySocket, not CollieSocket.
+Use this guide to install CollieSocket as a systemd service. For turnkey Docker Compose and rootless Podman Quadlet deployments, see [deploy/README.md](deploy/README.md) and the [CollieSocket image guide](docs/IMAGE.md). The repository's top-level [docker-compose.yml](docker-compose.yml) remains the upstream MollySocket example.
 
 ## Install the binary with a dedicated user
 

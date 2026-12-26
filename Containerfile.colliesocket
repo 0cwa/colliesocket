@@ -53,7 +53,7 @@ RUN set -eu; \
     ldconfig; \
     groupadd --gid 10001 colliesocket; \
     useradd --uid 10001 --gid 10001 --home-dir /var/lib/colliesocket --no-create-home --shell /usr/sbin/nologin colliesocket; \
-    install -d -m 0700 -o 10001 -g 10001 /var/lib/colliesocket /run/secrets/colliesocket; \
+    install -d -m 0700 -o 10001 -g 10001 /var/lib/colliesocket /etc/colliesocket /run/secrets/colliesocket; \
     ln -s mollysocket /usr/local/bin/colliesocket; \
     /usr/local/bin/mollysocket --version
 
