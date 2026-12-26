@@ -137,11 +137,31 @@ checks formatting, locked unit tests, image pins and synthetic CLI/provider
 behavior; the Signal job checks fake-TLS websocket delivery and the absence of
 test URL/CA overrides from release builds.
 
-The server, Signal and image jobs require a public repository. Image builds wait
-for both server and Signal checks, use native amd64/arm64 runners, and retain
-local archives and redacted results for one day. They have read-only repository
-permissions and no registry login, image push, release or deployment step.
-The inherited release and cron workflows remain restricted to
+The server, Signal and image jobs require a public repository. PR and branch
+image builds wait for both server and Signal checks, use native amd64/arm64
+runners, and retain local archives and redacted results for one day with
+read-only repository permissions.
+
+Tagged CollieSocket releases (`v*`) run
+[`colliesocket-release.yml`](../.github/workflows/colliesocket-release.yml) on
+`0cwa/colliesocket`, which validates the tag, verifies contracts/tests/pins,
+builds and smoke-tests the native `linux/amd64` and `linux/arm64` OCI images
+from `Containerfile.colliesocket`, publishes the versioned multi-arch manifest
+to `ghcr.io/0cwa/colliesocket:<tag>`, and attaches statically linked OpenSSL
+Linux binaries (glibc 2.36+) plus `SHA256SUMS` to the GitHub Release:
+
+```sh
+docker pull ghcr.io/0cwa/colliesocket:<tag>
+```
+
+> **First-release GHCR visibility note:** GitHub Container Registry creates new
+> packages as private by default. After the first tagged release pushes to
+> `ghcr.io/0cwa/colliesocket`, a repository maintainer must switch the package
+> visibility to **Public** in GitHub Packages settings and confirm anonymous
+> access (for example, `docker manifest inspect ghcr.io/0cwa/colliesocket:<tag>`
+> without credentials).
+
+The inherited upstream `release.yml` and cron workflows remain restricted to
 `mollyim/mollysocket`.
 
 Assess each run at its actual source commit. A missing run supplies no build or

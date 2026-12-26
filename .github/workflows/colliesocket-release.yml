@@ -1,0 +1,314 @@
+name: CollieSocket Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify release artifacts without publishing to GHCR or GitHub Releases
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: colliesocket-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tag, contracts, pins, and unit tests
+    if: github.repository == '0cwa/colliesocket'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Validate release tag syntax for Docker and GitHub Releases
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ${#TAG} -gt 128 || ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.((0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
+            echo "Invalid release tag (must be <=128 chars, SemVer without '+', and valid OCI tag): $TAG" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install pinned toolchain and verifiers
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
+          python3 -m pip install -r contracts/pairing/v1/tools/requirements.txt -r crates/colliesocket-push/tools/requirements.txt
+      - name: Verify contracts, pins, formatting, and locked unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 contracts/encrypted-push/v1/tools/conformance.py
+          python3 contracts/encrypted-push/v2/tools/conformance.py
+          python3 contracts/encrypted-push/v3/tools/conformance.py
+          python3 contracts/pairing/v1/tools/conformance.py
+          python3 tools/image/check-pins.py
+          cargo +1.90.0 fmt --all -- --check
+          cargo +1.90.0 test --locked
+
+  build-binaries:
+    name: Build static-OpenSSL binary linux/${{ matrix.arch }}
+    needs: verify
+    if: github.repository == '0cwa/colliesocket'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            gnu_triplet: x86_64-linux-gnu
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            gnu_triplet: aarch64-linux-gnu
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Build release binary with static OpenSSL in pinned bookworm builder
+        env:
+          GNU_TRIPLET: ${{ matrix.gnu_triplet }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm \
+            -v "$PWD:/build:ro" \
+            -v "$RUNNER_TEMP/out:/out" \
+            -w /work \
+            -e CARGO_INCREMENTAL=0 \
+            -e OPENSSL_STATIC=1 \
+            -e "OPENSSL_LIB_DIR=/usr/lib/${GNU_TRIPLET}" \
+            -e OPENSSL_INCLUDE_DIR=/usr/include \
+            -e 'RUSTFLAGS=--remap-path-prefix=/work=/usr/src/colliesocket' \
+            docker.io/library/rust:1.90.0-bookworm@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f \
+            bash -euo pipefail -c '
+              cp -a /build/. /work/
+              cargo +1.90.0 build --release --locked --bin mollysocket
+              install -m 0755 /work/target/release/mollysocket /out/mollysocket
+              install -m 0644 /usr/share/doc/libssl-dev/copyright /out/LICENSE-OpenSSL-Apache-2.0.txt
+            '
+      - name: Verify release isolation and package tarball
+        env:
+          ARCH: ${{ matrix.arch }}
+          RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.sha) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/release/package-binary.sh \
+            "$ARCH" \
+            "$RELEASE_VERSION" \
+            "$RUNNER_TEMP/out/mollysocket" \
+            "$RUNNER_TEMP/release-bin-$ARCH" \
+            "$RUNNER_TEMP/out/LICENSE-OpenSSL-Apache-2.0.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-binary-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-bin-${{ matrix.arch }}/*
+          retention-days: 1
+
+  build-images:
+    name: Build and smoke-test OCI image linux/${{ matrix.arch }}
+    needs: verify
+    if: github.repository == '0cwa/colliesocket'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Native builder with verified BuildKit image
+        id: buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        with:
+          version: v0.38.2
+          platforms: ${{ matrix.platform }}
+          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          buildkitd-flags: --oci-worker=true
+          cache-binary: false
+      - name: Build local archive and run isolated packaging smoke
+        env:
+          COLLIESOCKET_BUILDER: ${{ steps.buildx.outputs.name }}
+        run: bash tools/image/build.sh '${{ matrix.platform }}' 'colliesocket:release-${{ matrix.arch }}' "$RUNNER_TEMP/colliesocket-image-${{ matrix.arch }}"
+      - name: Push verified architecture image to GHCR
+        if: github.ref_type == 'tag' && inputs.dry_run != true
+        env:
+          ARCH: ${{ matrix.arch }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_configuration_digest"])' "$RUNNER_TEMP/colliesocket-image-${ARCH}/image-build.json")
+          stage_ref="ghcr.io/0cwa/colliesocket:stage-${RUN_ID}-${ARCH}"
+          printf '%s\n' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "$image_id" "$stage_ref"
+          docker push "$stage_ref"
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$stage_ref" | awk -F'@' '{print $2}')
+          case "$digest" in
+            sha256:[0-9a-f]*) ;;
+            *) echo "Unexpected pushed digest: $digest" >&2; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/image-digest-${ARCH}"
+          printf '%s\n' "$digest" > "$RUNNER_TEMP/image-digest-${ARCH}/digest.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.ref_type == 'tag' && inputs.dry_run != true
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image-digest-${{ matrix.arch }}/digest.txt
+          retention-days: 1
+
+  publish-manifest:
+    name: Publish multi-arch GHCR manifest
+    needs: [build-binaries, build-images]
+    if: github.repository == '0cwa/colliesocket' && github.ref_type == 'tag' && inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: image-digest-amd64
+          path: digests/amd64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: image-digest-arm64
+          path: digests/arm64
+      - name: Verify remote tag still points to build commit and push versioned manifest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          TAG: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          resolved_sha=$(GH_TOKEN="$GITHUB_TOKEN" gh api "repos/${REPO}/commits/refs/tags/${TAG}" --jq '.sha')
+          if [[ "$resolved_sha" != "$EXPECTED_SHA" ]]; then
+            echo "Tag ${TAG} moved or disappeared: expected ${EXPECTED_SHA}, got ${resolved_sha}" >&2
+            exit 1
+          fi
+          amd64_digest=$(tr -d '[:space:]' < digests/amd64/digest.txt)
+          arm64_digest=$(tr -d '[:space:]' < digests/arm64/digest.txt)
+          for d in "$amd64_digest" "$arm64_digest"; do
+            if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Invalid digest: $d" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          target_ref="ghcr.io/0cwa/colliesocket:${TAG}"
+          inspect_err=$(mktemp)
+          trap 'rm -f "$inspect_err"' EXIT
+          if existing_raw=$(docker buildx imagetools inspect "$target_ref" --raw 2>"$inspect_err"); then
+            if EXISTING_RAW="$existing_raw" AMD64_DIGEST="$amd64_digest" ARM64_DIGEST="$arm64_digest" \
+              python3 -c 'import json, os, sys; doc = json.loads(os.environ["EXISTING_RAW"]); sys.exit(0 if sorted(m.get("digest", "") for m in doc.get("manifests", [])) == sorted([os.environ["AMD64_DIGEST"], os.environ["ARM64_DIGEST"]]) else 1)'; then
+              echo "Existing manifest ${target_ref} already matches built digests; reusing."
+              exit 0
+            fi
+            echo "Refusing to overwrite existing manifest ${target_ref} with different digests." >&2
+            exit 1
+          elif ! grep -Fq "${target_ref}: not found" "$inspect_err" && ! grep -Eqi 'manifest unknown|MANIFEST_UNKNOWN' "$inspect_err"; then
+            echo "Registry error inspecting ${target_ref}; refusing to publish:" >&2
+            cat "$inspect_err" >&2
+            exit 1
+          fi
+          docker buildx imagetools create \
+            -t "$target_ref" \
+            "ghcr.io/0cwa/colliesocket@${amd64_digest}" \
+            "ghcr.io/0cwa/colliesocket@${arm64_digest}"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-binaries, publish-manifest]
+    if: github.repository == '0cwa/colliesocket' && github.ref_type == 'tag' && inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-binary-*
+          path: release-assets
+          merge-multiple: true
+      - name: Combine checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          resolved_sha=$(gh api "repos/${REPO}/commits/refs/tags/${TAG}" --jq '.sha')
+          if [[ "$resolved_sha" != "$EXPECTED_SHA" ]]; then
+            echo "Tag ${TAG} moved or disappeared: expected ${EXPECTED_SHA}, got ${resolved_sha}" >&2
+            exit 1
+          fi
+          cd release-assets
+          cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          prerelease_args=()
+          if [[ "$TAG" =~ -(alpha|beta|rc|dev) ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+          cat <<'EOF' | sed "s/__TAG__/${TAG}/g" > release-notes.md
+          CollieSocket __TAG__
+
+          ### Pre-built Linux binaries (glibc 2.36+, static OpenSSL 3)
+          Download the archive for your architecture (`linux-amd64` or `linux-arm64`), verify against `SHA256SUMS`, install `colliesocket` to `/usr/local/bin/colliesocket`, and run:
+
+          ```sh
+          colliesocket init --systemd-user --enable
+          ```
+
+          ### Container image (multi-arch `linux/amd64`, `linux/arm64`)
+          ```sh
+          docker pull ghcr.io/0cwa/colliesocket:__TAG__
+          ```
+          EOF
+          gh release create "$TAG" \
+            --verify-tag \
+            --repo "$REPO" \
+            --title "CollieSocket ${TAG}" \
+            --notes-file release-notes.md \
+            "${prerelease_args[@]}" \
+            ./*.tar.gz \
+            SHA256SUMS
