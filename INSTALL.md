@@ -34,7 +34,19 @@ Run the commands marked `#` as root. If you have existing scripts or units that 
 # ln -s /usr/local/bin/colliesocket /usr/local/bin/ms
 ```
 
-## Install systemd services
+## Quick start (single-user / systemd user service)
+
+For a single-user setup without manual directory or permission steps, run `colliesocket init`:
+
+```console
+$ colliesocket init --systemd-user --enable
+```
+
+This creates `0700` config and state directories (`~/.config/colliesocket` and `~/.local/share/colliesocket` by default), generates a `0600` `vapid.key` without printing secrets, writes a `0600` `config.toml` (`webserver = false`, loopback readiness on `127.0.0.1:8021`), installs `~/.config/systemd/user/colliesocket.service`, enables it, and verifies `colliesocket ready`. Re-running `colliesocket init` is idempotent and never overwrites an existing VAPID key, config file, or database.
+
+Pass `--config-dir`, `--state-dir`, or `-c <path>` to customize locations (for example, inside a container or dedicated service account).
+
+## Install systemd services (system-wide)
 
 From the same checkout, install the two CollieSocket service units and reload systemd:
 
