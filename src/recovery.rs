@@ -1088,7 +1088,7 @@ pub fn lookup_active_v4_receiver(
     let store = open_store(db_path)?;
     let conn = store.connection();
 
-    let grant: Option<(
+    type RecoveryGrantRow = (
         String,
         i64,
         i64,
@@ -1101,7 +1101,8 @@ pub fn lookup_active_v4_receiver(
         String,
         String,
         i64,
-    )> = conn
+    );
+    let grant: Option<RecoveryGrantRow> = conn
         .query_row(
             "SELECT receiver_generation, subscription_epoch, grant_revision, product,
                     installation_id, enrollment_generation, controller_public_key,
@@ -1171,7 +1172,7 @@ pub fn lookup_active_v4_receiver(
         return Err("recovery_not_confirmed");
     }
 
-    let reachability = observed_reachability(conn, account_id, receiver_id, grant_revision as i64)?;
+    let reachability = observed_reachability(conn, account_id, receiver_id, grant_revision)?;
     let controller_public_key = parse_pk(&pk_b64)?;
     let (generation, subscription_epoch, subscription) = if link_state == "unlinked" {
         if scope == "erase_only" && erase_allowed == 1 && erase_after_unlink_consented == 1 {
@@ -1474,7 +1475,7 @@ fn claim_query(
         .transaction()
         .map_err(|_| "db_unavailable")?;
 
-    let row: Option<(
+    type RecoveryCommandRow = (
         String,
         String,
         String,
@@ -1486,7 +1487,8 @@ fn claim_query(
         String,
         i64,
         u32,
-    )> = if let Some(target_id) = command_id {
+    );
+    let row: Option<RecoveryCommandRow> = if let Some(target_id) = command_id {
         tx.query_row(
             "SELECT command_id, account_id, receiver_id, receiver_generation,
                         subscription_epoch, grant_revision, action, delivery_mode,

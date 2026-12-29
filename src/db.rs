@@ -123,6 +123,7 @@ impl MollySocketDb {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn update_last_registration(&self, uuid: &str) -> Result<()> {
         let now = OptTime::from(SystemTime::now());
         self.db.lock().unwrap().execute(
@@ -189,6 +190,7 @@ impl MollySocketDb {
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?
     }
 
+    #[allow(dead_code)]
     pub fn rm(&self, uuid: &str) -> Result<()> {
         self.db
             .lock()

@@ -4,12 +4,14 @@ use url::Url;
 pub mod post_allowed;
 
 /// Kept for callers using the upstream helper; never retain path/query tokens.
+#[allow(dead_code)]
 pub fn anonymize_url(_: &str) -> String {
     "[redacted endpoint]".into()
 }
 
 /// A bare endpoint has no account, epoch, or encryption capability context.
 /// Account-aware CLI commands use guarded enqueue or explicit legacy wake.
+#[allow(dead_code)]
 pub async fn ping(_: Url) -> Result<reqwest::Response> {
     Err(eyre!("encryption_required"))
 }

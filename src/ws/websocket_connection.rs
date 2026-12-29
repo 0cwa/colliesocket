@@ -54,6 +54,7 @@ async fn queue_keepalive(sender: &mpsc::Sender<()>) -> Result<()> {
 pub(super) const USER_AGENT: &str = "Signal-Android/8.3.4 Android/36";
 
 #[derive(Debug)]
+#[allow(clippy::enum_variant_names)]
 pub enum Error {
     Ws,
     PushError,

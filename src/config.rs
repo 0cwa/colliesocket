@@ -452,16 +452,14 @@ impl Config {
         }
         if self.is_endpoint_allowed_by_user(url) {
             EndpointValidity::Ok
-        } else {
-            if url.scheme() == "https" && self.allowed_endpoints.iter().any(|s| s == "*") {
-                if url.resolve_allowed().await.unwrap_or(vec![]).len().gt(&0) {
-                    EndpointValidity::Ok
-                } else {
-                    EndpointValidity::Private
-                }
+        } else if url.scheme() == "https" && self.allowed_endpoints.iter().any(|s| s == "*") {
+            if url.resolve_allowed().await.unwrap_or(vec![]).len().gt(&0) {
+                EndpointValidity::Ok
             } else {
-                EndpointValidity::NotInConfig
+                EndpointValidity::Private
             }
+        } else {
+            EndpointValidity::NotInConfig
         }
     }
 
@@ -513,9 +511,9 @@ impl Config {
                 let mut matches = url
                     .query_pairs()
                     .filter(|(name, _)| name.as_ref() == required_name.as_str());
-                if !matches
+                if matches
                     .next()
-                    .is_some_and(|(_, value)| value.as_ref() == required_value.as_str())
+                    .is_none_or(|(_, value)| value.as_ref() != required_value.as_str())
                     || matches.next().is_some()
                 {
                     return false;

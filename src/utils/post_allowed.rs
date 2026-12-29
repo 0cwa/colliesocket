@@ -295,6 +295,7 @@ async fn post_with_policy(
     .ok_or_else(|| eyre!(Error::TransportFailed))
 }
 
+#[cfg(test)]
 async fn post_with_guard(
     url: Url,
     payload: Payload,
