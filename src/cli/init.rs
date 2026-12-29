@@ -690,6 +690,8 @@ fn ensure_private_dir(dir: &Path) -> Result<(fs::File, ItemOutcome), &'static st
     let uid = unsafe { libc::geteuid() };
     let parent_mode = parent_meta.mode();
     let parent_owner_ok = parent_meta.uid() == uid || parent_meta.uid() == 0;
+    // mode_t is u16 on macOS and u32 on Linux.
+    #[allow(clippy::unnecessary_cast)]
     let parent_protects_entries =
         (parent_mode & 0o022) == 0 || (parent_mode & (libc::S_ISVTX as u32)) != 0;
     if !parent_meta.is_dir() || !parent_owner_ok || !parent_protects_entries {

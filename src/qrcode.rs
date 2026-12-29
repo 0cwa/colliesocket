@@ -159,8 +159,9 @@ fn draw(qr: &QrCode, border: i32) -> String {
 }
 
 /// Return QRCode in svg format
+#[allow(dead_code)]
 pub fn url_to_svg_qr(url: &Url) -> String {
-    let qr = QrCode::encode_text(&url.as_str(), QrCodeEcc::Low).unwrap();
+    let qr = QrCode::encode_text(url.as_str(), QrCodeEcc::Low).unwrap();
     let mut result = String::new();
     let border: i32 = 4;
     result += "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";

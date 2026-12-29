@@ -71,6 +71,7 @@ pub enum StatePathProblem {
     Directory,
     Database,
     Sidecar,
+    #[cfg_attr(any(unix, windows), allow(dead_code))]
     UnsupportedPlatform,
 }
 
@@ -460,7 +461,7 @@ impl Subscription {
 
 impl Enrollment {
     pub fn validate(&self) -> Result<()> {
-        if !matches!(self.enrollment_version, 1 | 2 | 3) {
+        if !matches!(self.enrollment_version, 1..=3) {
             return Err(StoreError::UnsupportedVersion);
         }
         match self.control_key.as_deref() {
@@ -506,7 +507,7 @@ impl Enrollment {
 impl Event {
     pub fn validate(&self, now: i64) -> Result<()> {
         let time_ok = |v: i64| v >= 0 && (v as u64) <= MAX_JSON_INTEGER;
-        if !matches!(self.version, 1 | 2 | 3 | 4)
+        if !matches!(self.version, 1..=4)
             || !canonical_uuid(&self.event_id, true)
             || !valid_instance(&self.instance)
             || !valid_epoch(self.subscription_epoch)
@@ -563,9 +564,6 @@ impl Event {
 
 pub fn validate_enrollment(enrollment: &Enrollment) -> Result<()> {
     enrollment.validate()
-}
-pub fn validate_subscription(subscription: &Subscription) -> Result<()> {
-    subscription.validate()
 }
 pub fn validate_event(event: &Event, now: i64) -> Result<()> {
     event.validate(now)
@@ -635,6 +633,7 @@ pub struct QueuedEvent {
     pub account_id: String,
     pub subscription: Subscription,
     pub event: Event,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub attempt: u32,
     lease_token: String,
     receiver_generation: Option<String>,
@@ -649,6 +648,21 @@ pub enum DeliveryOutcome {
     ProviderRejected,
     PermanentFailure,
 }
+
+type EncryptedSubscriptionRow = (
+    String,
+    String,
+    u32,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
+type ControlSubscriptionRow = (String, String, Option<String>, Option<i64>, String);
+
+type ConfirmationSubscriptionRow = (String, String, u32, Option<String>, Option<String>);
 
 pub struct PushStore {
     db: Connection,
@@ -756,16 +770,7 @@ impl PushStore {
         if receipt(tx, enrollment, hash)?.is_none() {
             return Ok(false);
         }
-        let row: Option<(
-            String,
-            String,
-            u32,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-        )> = tx
+        let row: Option<EncryptedSubscriptionRow> = tx
             .query_row(
                 "SELECT subscription_json,state,connection_device_id,connection_password,connection_endpoint,control_key,import_id,import_seq FROM encrypted_subscriptions WHERE account_id=?1",
                 [&enrollment.account_id],
@@ -825,16 +830,7 @@ impl PushStore {
         if count >= MAX_REQUESTS_PER_ACCOUNT {
             return Err(StoreError::CapacityExceeded);
         }
-        let existing: Option<(
-            String,
-            String,
-            u32,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-        )> = tx
+        let existing: Option<EncryptedSubscriptionRow> = tx
             .query_row(
                 "SELECT subscription_json,state,connection_device_id,connection_password,connection_endpoint,control_key,import_id,import_seq FROM encrypted_subscriptions WHERE account_id=?1",
                 [&enrollment.account_id],
@@ -1099,7 +1095,7 @@ impl PushStore {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current: Option<(String, String, Option<String>, Option<i64>, String)> = tx.query_row(
+        let current: Option<ControlSubscriptionRow> = tx.query_row(
             "SELECT s.subscription_json,s.control_key,s.last_control_digest,s.control_status_at,s.state FROM encrypted_subscriptions s JOIN connections c ON c.uuid=s.account_id JOIN encrypted_subscription_generations g ON g.account_id=s.account_id WHERE s.account_id=?1 AND c.device_id=?2 AND c.password=?3 AND c.endpoint=?4 AND c.forbidden=0 AND s.control_key IS NOT NULL AND g.generation=?5",
             params![co.uuid,co.device_id,co.password,co.endpoint,expected_generation],
             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
@@ -1618,7 +1614,7 @@ fn enqueue_event(tx: &Transaction<'_>, account_id: &str, event: &Event, now: i64
         }
         return Ok(false);
     }
-    let current: Option<(String, String, u32, Option<String>, Option<String>)> = tx
+    let current: Option<ConfirmationSubscriptionRow> = tx
         .query_row(
             "SELECT subscription_json,state,connection_device_id,control_key,import_id FROM encrypted_subscriptions WHERE account_id=?1",
             [account_id],

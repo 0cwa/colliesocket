@@ -1,4 +1,5 @@
 #[rustfmt::skip]
+#[allow(dead_code, clippy::enum_variant_names, clippy::large_enum_variant)]
 mod proto_signalservice;
 #[rustfmt::skip]
 mod proto_websocketresources;
