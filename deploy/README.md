@@ -18,6 +18,22 @@ The example uses the [Linux amd64 and arm64 release](https://github.com/0cwa/col
 Keep `COLLIESOCKET_IMAGE` exported for every Compose command. You can also use a
 locally loaded image from `tools/image/build.sh`.
 
+**Existing installations.** Keep the original Compose project name for each service,
+including during upgrades. Changing the name selects a different network and
+can start CollieSocket with empty config and state volumes.
+
+**New installs alongside [Collie Whistle](https://github.com/0cwa/collie-whistle/blob/main/deploy/README.md).**
+Both guides use `deploy/compose.yml`, so Compose defaults to project `deploy`
+and network `deploy_default` for both. After setting each guide’s environment
+variables, validate each configuration from its repository root.
+
+- CollieSocket → `docker compose -p colliesocket -f deploy/compose.yml config -q`
+- Whistle → `docker compose -p collie-whistle -f deploy/compose.yml config -q`
+
+Use the same `-p` option for every command in each guide, including `up`, `ps`,
+`exec` and `stop`. If one service already exists, choose an unused name only
+for the new service. The examples below show the single-service defaults.
+
 ```console
 $ export COLLIESOCKET_IMAGE=ghcr.io/0cwa/colliesocket:v1.7.1-collie.1
 $ docker compose -f deploy/compose.yml up -d
