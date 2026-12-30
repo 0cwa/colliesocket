@@ -5,8 +5,8 @@ Wants=network-online.target
 Requires=colliesocket-init.service
 
 [Container]
-# Replace <tag> with a published release tag (or a locally built image from tools/image/build.sh).
-Image=ghcr.io/0cwa/colliesocket:<tag>
+# Keep Image= identical in the init and server units.
+Image=ghcr.io/0cwa/colliesocket:v1.7.1-collie.1
 User=10001:10001
 ReadOnly=true
 DropCapability=ALL

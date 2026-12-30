@@ -151,14 +151,14 @@ to `ghcr.io/0cwa/colliesocket:<tag>`, and attaches statically linked OpenSSL
 Linux binaries (glibc 2.36+) plus `SHA256SUMS` to the GitHub Release:
 
 ```sh
-docker pull ghcr.io/0cwa/colliesocket:<tag>
+docker pull ghcr.io/0cwa/colliesocket:v1.7.1-collie.1
 ```
 
 > **First-release GHCR visibility note:** GitHub Container Registry creates new
 > packages as private by default. After the first tagged release pushes to
 > `ghcr.io/0cwa/colliesocket`, a repository maintainer must switch the package
 > visibility to **Public** in GitHub Packages settings and confirm anonymous
-> access (for example, `docker manifest inspect ghcr.io/0cwa/colliesocket:<tag>`
+> access (for example, `docker manifest inspect ghcr.io/0cwa/colliesocket:v1.7.1-collie.1`
 > without credentials).
 
 The inherited upstream `release.yml` and cron workflows remain restricted to
